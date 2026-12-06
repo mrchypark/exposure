@@ -90,7 +90,7 @@ func TestNewMetadataCanonicalHTTPRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			canonicalValue, err := contractJSON(value)
+			canonicalValue, err := typedCatalogJSON(value)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -199,6 +199,37 @@ func TestRawMetadataCanonicalHTTPAndNativeCriteria(t *testing.T) {
 	for _, bad := range []json.RawMessage{json.RawMessage("null"), json.RawMessage(`{"x":1,"x":2}`), json.RawMessage{'"', 0xff, '"'}} {
 		if _, err := canonicalMetadataValue(bad); err == nil {
 			t.Fatal("invalid raw metadata normalized instead of rejected")
+		}
+	}
+}
+
+// A byte-level protocol vector, not an assertion about the active JSON engine.
+func TestNewRawMetadataTypedSeparatorBytes(t *testing.T) {
+	for _, input := range []json.RawMessage{
+		json.RawMessage(`{"z":9007199254740993,"a":"&<>\u2028\u2029\\u2028"}`),
+		json.RawMessage("{\"a\":\"&<>\u2028\u2029\\\\u2028\",\"z\":9007199254740993}"),
+	} {
+		normalized, err := canonicalMetadataValue(input)
+		const expected = `{"a":"&<>\u2028\u2029\\u2028","z":9007199254740993}`
+		if err != nil || string(normalized) != expected {
+			t.Fatalf("new raw typed bytes: %s (%v)", normalized, err)
+		}
+		embedded, err := typedCatalogJSON(struct {
+			Body json.RawMessage `json:"body"`
+		}{normalized})
+		const expectedEmbedded = `{"body":{"a":"&<>\u2028\u2029\\u2028","z":9007199254740993}}`
+		if err != nil || string(embedded) != expectedEmbedded {
+			t.Fatalf("typed embedded bytes: %s (%v)", embedded, err)
+		}
+		// Contract canonicalization normally semantic-decodes typed bytes first.
+		var semantic any
+		if strictJSON(embedded, &semantic) != nil {
+			t.Fatal("bad typed bytes")
+		}
+		contract, err := contractJSON(semantic)
+		expectedContract := "{\"body\":{\"a\":\"&<>\u2028\u2029\\\\u2028\",\"z\":9007199254740993}}"
+		if err != nil || string(contract) != expectedContract {
+			t.Fatalf("contract bytes: %s (%v)", contract, err)
 		}
 	}
 }

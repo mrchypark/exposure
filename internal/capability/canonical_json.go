@@ -59,7 +59,15 @@ func canonicalMetadataValue(raw json.RawMessage) (json.RawMessage, error) {
 	if err := strictJSON(raw, &value); err != nil {
 		return nil, err
 	}
-	return contractJSON(value)
+	// NEW raw metadata explicitly escapes JS separators before typed embedding:
+	// json v1 preserves raw bytes while json v2 re-escapes them. Contract JSON
+	// separately decodes this value and emits its own UTF8 separator convention.
+	canonical, err := contractJSON(value)
+	if err != nil {
+		return nil, err
+	}
+	canonical = bytes.ReplaceAll(canonical, []byte("\u2028"), []byte(`\u2028`))
+	return bytes.ReplaceAll(canonical, []byte("\u2029"), []byte(`\u2029`)), nil
 }
 func typedCatalogJSON(value any) ([]byte, error) {
 	var b bytes.Buffer

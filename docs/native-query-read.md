@@ -152,7 +152,10 @@ New pointer nulls, case aliases and duplicates are rejected. The shared fixture
 `internal/capability/testdata/pep-only-read-capability.json` fixes typed field
 order and contract/catalog digest expectations for the Grant counterpart.
 New raw rule/default/denial metadata is normalized as semantic JSON with exact
-numbers and sorted object keys. Actual Grant HTTP frames cover HTML escaping,
+numbers and sorted object keys. NEW raw typed metadata explicitly uses JSON
+`\u2028`/`\u2029` escapes; contract JSON uses semantic UTF8 separators. This
+does not depend on whether the Go JSON engine preserves or re-escapes raw bytes.
+Actual Grant HTTP frames cover HTML escaping,
 Unicode separators and literal backslash-u values for both digest products;
 legacy typed field order and omitted-policy digest vectors remain unchanged.
 

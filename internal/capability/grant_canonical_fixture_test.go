@@ -1,6 +1,7 @@
 package capability
 
 import (
+	"bytes"
 	"os"
 	"testing"
 )
@@ -30,6 +31,21 @@ func TestGrantIndependentEscapingHTTPFixture(t *testing.T) {
 			}
 			if got := catalogDigest(&cat); got != typed {
 				t.Fatal("independent typed catalog mismatch", got)
+			}
+			// Independent peer bytes pin the typed product, not the JSON engine.
+			expected, err := os.ReadFile("testdata/grant-escaping-catalog.canonical.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire := struct {
+				SchemaVersion uint64       `json:"schemaVersion"`
+				ProviderID    string       `json:"providerId"`
+				Generation    uint64       `json:"generation"`
+				Capabilities  []capability `json:"capabilities"`
+			}{cat.SchemaVersion, cat.ProviderID, cat.Generation, cat.Capabilities}
+			actual, err := typedCatalogJSON(wire)
+			if err != nil || !bytes.Equal(actual, bytes.TrimSuffix(expected, []byte("\n"))) {
+				t.Fatalf("independent typed bytes differ: %s (%v)", actual, err)
 			}
 		})
 	}
