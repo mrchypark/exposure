@@ -30,6 +30,8 @@ type Config struct {
 // Public-authn quotas are per Exposure process instance; deployment-wide
 // enforcement needs an explicitly selected shared limiter and is not implied.
 type ProxyConfig struct {
+	CredentialVerifiersFile                                            string
+	AuthorizationContext                                               bool
 	AuthorizationMode, UpstreamToken                                   string
 	Enabled                                                            bool
 	DataAddr, AdminAddr                                                string
@@ -77,9 +79,11 @@ func Load() (Config, error) {
 		}
 	}
 	c.Proxy = ProxyConfig{
-		AuthorizationMode: os.Getenv("EXPOSURE_PROVIDER_AUTHORIZATION_MODE"),
-		Enabled:           os.Getenv("EXPOSURE_PROXY_ENABLED") == "true",
-		DataAddr:          env("EXPOSURE_DATA_ADDR", ":8082"), AdminAddr: env("EXPOSURE_ADMIN_ADDR", c.ListenAddr),
+		CredentialVerifiersFile: os.Getenv("EXPOSURE_CREDENTIAL_VERIFIERS_FILE"),
+		AuthorizationContext:    os.Getenv("EXPOSURE_AUTHORIZATION_CONTEXT") == "true",
+		AuthorizationMode:       os.Getenv("EXPOSURE_PROVIDER_AUTHORIZATION_MODE"),
+		Enabled:                 os.Getenv("EXPOSURE_PROXY_ENABLED") == "true",
+		DataAddr:                env("EXPOSURE_DATA_ADDR", ":8082"), AdminAddr: env("EXPOSURE_ADMIN_ADDR", c.ListenAddr),
 		ProviderID: os.Getenv("EXPOSURE_PROVIDER_ID"), PepClientID: os.Getenv("EXPOSURE_PEP_CLIENT_ID"),
 		Origin: os.Getenv("EXPOSURE_PROVIDER_ORIGIN"), ExpectedCatalogDigest: os.Getenv("EXPOSURE_EXPECTED_CATALOG_DIGEST"),
 		AppAuthKey: os.Getenv("EXPOSURE_GRANT_APP_AUTH_KEY"), AuthnLimiterKey: os.Getenv("EXPOSURE_AUTHN_LIMITER_KEY"),
@@ -178,7 +182,7 @@ func Load() (Config, error) {
 		if c.Proxy.ProviderID == "" || c.Proxy.PepClientID == "" || c.Proxy.AppAuthKey == "" || c.Proxy.AuthnLimiterKey == "" || !isDigest(c.Proxy.ExpectedCatalogDigest) {
 			return Config{}, fmt.Errorf("proxy provider ID, PEP client ID, app auth key, limiter key, and expected catalog digest are required")
 		}
-		if c.Proxy.AuthorizationMode != "forward-user" && c.Proxy.AuthorizationMode != "service-token" {
+		if c.Proxy.AuthorizationMode != "forward-user" && c.Proxy.AuthorizationMode != "service-token" && c.Proxy.AuthorizationMode != "trusted-identity" {
 			return Config{}, fmt.Errorf("proxy requires an explicit provider authorization mode")
 		}
 		if c.Proxy.DataAddr == c.Proxy.AdminAddr {
@@ -196,13 +200,41 @@ func (c ProxyConfig) ValidateUpstreamAuthorization() error {
 		if c.UpstreamToken == "" || strings.ContainsAny(c.UpstreamToken, " \t\r\n") {
 			return fmt.Errorf("service-token mode requires a raw provider token")
 		}
-	} else if (c.AuthorizationMode != "" && c.AuthorizationMode != "forward-user") || c.UpstreamToken != "" {
+	} else if (c.AuthorizationMode != "" && c.AuthorizationMode != "forward-user" && c.AuthorizationMode != "trusted-identity") || c.UpstreamToken != "" {
 		return fmt.Errorf("invalid provider authorization configuration")
+	}
+	if c.AuthorizationMode == "trusted-identity" && c.CredentialMode != "verified" && c.CredentialMode != "trusted" {
+		return fmt.Errorf("trusted identity upstream requires verified or trusted credentials")
 	}
 	return nil
 }
 
 func (c ProxyConfig) ValidateCredentialMode() error {
+	if c.CredentialMode == "verified" {
+		trusted := c
+		trusted.CredentialMode = "trusted"
+		trusted.CredentialVerifiersFile = ""
+		if c.CredentialVerifiersFile == "" {
+			return fmt.Errorf("verified credential mode requires verifier file")
+		}
+		if c.AuthorizationMode != "service-token" && c.AuthorizationMode != "trusted-identity" {
+			return fmt.Errorf("verified credential mode requires service-token or trusted-identity upstream")
+		}
+		if len(c.TrustedGatewayKey) < 32 {
+			return fmt.Errorf("verified mode requires gateway key at least32bytes")
+		}
+		// The trusted Grant wire authenticates audience from the gateway client ID.
+		if c.TrustedAudienceName() != c.TrustedClientIDName() {
+			return fmt.Errorf("verified mode requires matching trusted audience and client ID")
+		}
+		return trusted.ValidateCredentialMode()
+	}
+	if c.CredentialVerifiersFile != "" {
+		return fmt.Errorf("verifier file requires verified credential mode")
+	}
+	if c.AuthorizationContext && c.AuthorizationMode != "service-token" {
+		return fmt.Errorf("authorization context requires service-token upstream")
+	}
 	if c.GoauthyUserClientID != "" || c.GoauthyUserResourceAudience != "" {
 		if c.CredentialMode != "goauthy" {
 			return fmt.Errorf("Goauthy user profile requires goauthy credential mode")

@@ -1,23 +1,30 @@
 package capability
 
 import (
+	"encoding/json"
 	"errors"
 	"net/url"
 	"sort"
 	"strings"
 
+	"github.com/cyberphone/json-canonicalization/go/src/webpki.org/jsoncanonicalizer"
 	"github.com/ganigeorgiev/fexpr"
 )
 
 type recordScopePolicy struct {
-	FilterParameter string            `json:"filterParameter"`
-	RowKey          string            `json:"rowKey"`
-	Grammar         string            `json:"grammar"`
-	MaxIDs          uint64            `json:"maxIds"`
-	MaxFilterBytes  uint64            `json:"maxFilterBytes"`
-	AllowedFields   []string          `json:"allowedFields"`
-	SortParameter   string            `json:"sortParameter,omitempty"`
-	Pagination      *paginationPolicy `json:"pagination,omitempty"`
+	Mutation            bool              `json:"mutation,omitempty"`
+	ContextParameters   []string          `json:"contextParameters,omitempty"`
+	Transport           string            `json:"transport,omitempty"`
+	ScopeHeader         string            `json:"scopeHeader,omitempty"`
+	FilterParameter     string            `json:"filterParameter"`
+	RowKey              string            `json:"rowKey"`
+	Grammar             string            `json:"grammar"`
+	MaxIDs              uint64            `json:"maxIds"`
+	MaxFilterBytes      uint64            `json:"maxFilterBytes"`
+	AllowedFields       []string          `json:"allowedFields"`
+	SortParameter       string            `json:"sortParameter,omitempty"`
+	Pagination          *paginationPolicy `json:"pagination,omitempty"`
+	ProjectionParameter string            `json:"projectionParameter,omitempty"`
 }
 type paginationPolicy struct {
 	PageParameter      string `json:"pageParameter,omitempty"`
@@ -25,7 +32,20 @@ type paginationPolicy struct {
 	SkipTotalParameter string `json:"skipTotalParameter,omitempty"`
 }
 type recordScope struct {
-	IDs []string `json:"ids"`
+	IDs    []string `json:"ids"`
+	Digest string   `json:"digest,omitempty"`
+}
+
+func scopeIDsDigest(ids []string) string {
+	b, e := json.Marshal(ids)
+	if e != nil {
+		return ""
+	}
+	b, e = jsoncanonicalizer.Transform(b)
+	if e != nil {
+		return ""
+	}
+	return shaBytes(b)
 }
 
 // fexpr decodes quote/backslash and n/r/t escapes, but not Go's \u or \x
@@ -50,7 +70,9 @@ func validateRecordScope(c capability) error {
 	if p == nil {
 		return nil
 	}
-	if c.Request.Body != "none" || c.Method != "GET" || c.AccessMode != "authorized" || c.Resource == nil || c.Resource.ID.Kind != "constant" || p.Grammar != "fexpr" || p.MaxIDs == 0 || p.MaxIDs > 199 || p.MaxFilterBytes == 0 || p.MaxFilterBytes > 65536 || !rootField(p.RowKey) || !rootField(p.FilterParameter) {
+	headerJSON := p.Transport == "header-json" && p.ScopeHeader == "X-Authz-Scope" && p.Grammar == "json" && p.MaxIDs <= 5000
+	legacy := p.Transport == "" && p.ScopeHeader == "" && p.Grammar == "fexpr" && p.MaxIDs <= 199
+	if c.AccessMode != "authorized" || c.Resource == nil || c.Resource.ID.Kind != "constant" || (!headerJSON && !legacy) || p.MaxIDs == 0 || !rootField(p.RowKey) {
 		return errors.New("invalid record scope policy")
 	}
 	last := ""
@@ -62,6 +84,17 @@ func validateRecordScope(c capability) error {
 	}
 	if !sort.StringsAreSorted(p.AllowedFields) || !containsField(p.AllowedFields, p.RowKey) {
 		return errors.New("scope row key missing from fields")
+	}
+	if p.Mutation {
+		jsonWrite := (c.Method == "POST" || c.Method == "PATCH") && c.Request.Body == "json" && c.Request.MaxBytes > 0
+		emptyDelete := c.Method == "DELETE" && c.Request.Body == "none" && c.Request.MaxBytes == 0
+		if !headerJSON || (!jsonWrite && !emptyDelete) || c.Query.Mode != "none" || len(c.Query.Parameters) != 0 || len(p.ContextParameters) != 0 || p.FilterParameter != "" || p.MaxFilterBytes != 0 || p.SortParameter != "" || p.Pagination != nil || p.ProjectionParameter != "" || c.ResponseAuthorization != nil || len(p.AllowedFields) != 1 {
+			return errors.New("invalid explicit mutation scope policy")
+		}
+		return nil
+	}
+	if c.Request.Body != "none" || c.Method != "GET" || p.MaxFilterBytes == 0 || p.MaxFilterBytes > 65536 || !rootField(p.FilterParameter) {
+		return errors.New("invalid read scope policy")
 	}
 	foundFilter, foundSort := false, p.SortParameter == ""
 	for _, q := range c.Query.Parameters {
@@ -96,7 +129,31 @@ func validateRecordScope(c capability) error {
 		}
 		roles[response.QueryParameter] = "text"
 	}
+	if p.ProjectionParameter != "" {
+		if !rootField(p.ProjectionParameter) || roles[p.ProjectionParameter] != "" {
+			return errors.New("ambiguous projection parameter")
+		}
+		roles[p.ProjectionParameter] = "text"
+	}
+	last = ""
+	for _, name := range p.ContextParameters {
+		if !headerJSON || !rootField(name) || name <= last || roles[name] != "" {
+			return errors.New("invalid scope context parameter")
+		}
+		last = name
+		for _, q := range c.Query.Parameters {
+			if q.Name == name && !q.Repeated {
+				roles[name] = q.Format
+			}
+		}
+		if roles[name] == "" {
+			return errors.New("undeclared scope context parameter")
+		}
+	}
 	for _, q := range c.Query.Parameters {
+		if q.Name == p.ProjectionParameter && q.Required {
+			return errors.New("projection parameter must be optional")
+		}
 		if roles[q.Name] == "" || roles[q.Name] != q.Format || q.Repeated {
 			return errors.New("query parameter has no safe scope role")
 		}
@@ -115,6 +172,9 @@ func containsField(fields []string, s string) bool {
 // Parse and re-render the complete expression: raw text (including comments or
 // parentheses) can never escape the generated authorization conjunction.
 func scopeClientFilter(raw string, p *recordScopePolicy) (string, int, error) {
+	if uint64(len(raw)) > p.MaxFilterBytes {
+		return "", 0, errors.New("client filter exceeds policy bound")
+	}
 	if raw == "" {
 		return "", 0, nil
 	}
@@ -182,9 +242,38 @@ func validateScopeRequest(raw string, p *recordScopePolicy) error {
 	if p == nil {
 		return nil
 	}
+	if p.Mutation {
+		if raw != "" {
+			return errors.New("mutation scope does not accept query parameters")
+		}
+		return nil
+	}
 	values, err := url.ParseQuery(raw)
 	if err != nil {
 		return err
+	}
+	if uint64(len(values.Get(p.FilterParameter))) > p.MaxFilterBytes {
+		return errors.New("client filter exceeds policy bound")
+	}
+	if p.ProjectionParameter != "" && values.Get(p.ProjectionParameter) != "" {
+		seen := map[string]bool{}
+		for _, field := range strings.Split(values.Get(p.ProjectionParameter), ",") {
+			root, _, nested := strings.Cut(field, ".")
+			validLeaf := p.Transport == "header-json" && nested && containsField(p.AllowedFields, root)
+			if validLeaf {
+				for _, part := range strings.Split(field, ".") {
+					validLeaf = validLeaf && rootField(part)
+				}
+			}
+			if (!containsField(p.AllowedFields, field) && !validLeaf) || seen[field] {
+				return errors.New("invalid field selection")
+			}
+			seen[field] = true
+		}
+	}
+	// The authenticated backend adapter owns native filter/sort field resolution.
+	if p.Transport == "header-json" {
+		return nil
 	}
 	if _, _, err = scopeClientFilter(values.Get(p.FilterParameter), p); err != nil {
 		return err
@@ -211,13 +300,22 @@ func applyRecordScope(raw string, p *recordScopePolicy, scope *recordScope) (str
 	if scope == nil || scope.IDs == nil || uint64(len(scope.IDs)) > p.MaxIDs {
 		return "", errors.New("missing or oversized record scope")
 	}
+	if p.Mutation && raw != "" {
+		return "", errors.New("mutation scope does not accept query parameters")
+	}
 	values, err := url.ParseQuery(raw)
 	if err != nil {
 		return "", err
 	}
-	client, count, err := scopeClientFilter(values.Get(p.FilterParameter), p)
-	if err != nil {
-		return "", err
+	var client string
+	var count int
+	if p.Transport != "header-json" {
+		client, count, err = scopeClientFilter(values.Get(p.FilterParameter), p)
+		if err != nil {
+			return "", err
+		}
+	} else if uint64(len(values.Get(p.FilterParameter))) > p.MaxFilterBytes {
+		return "", errors.New("client filter exceeds policy bound")
 	}
 	parts := make([]string, 0, len(scope.IDs))
 	last := ""
@@ -227,6 +325,13 @@ func applyRecordScope(raw string, p *recordScopePolicy, scope *recordScope) (str
 		}
 		last = id
 		parts = append(parts, p.RowKey+" = "+quoteFilterText(id))
+	}
+	if p.Transport == "header-json" {
+		b, _ := json.Marshal(scope)
+		if len(b) > 48<<10 || scope.Digest != scopeIDsDigest(scope.IDs) {
+			return "", errors.New("invalid or oversized scope digest")
+		}
+		return raw, nil
 	}
 	scoped := "1 = 0"
 	clauses := len(parts)

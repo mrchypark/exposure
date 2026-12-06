@@ -12,12 +12,18 @@ plumbing; no service-specific data adapter or compiled plant operation exists.
 | `public_authn` | Credential-free, rate-limited request to the configured auth upstream; no per-request Grant decision. The upstream authenticates the user and issues its native response/token. |
 | `authorized`, `forward-user` | Grant validates the identity and authorizes the bound request; Exposure forwards the user's bearer to the configured upstream. |
 | `authorized`, `service-token` | Grant validates the user's identity and authorizes the bound request; Exposure replaces the upstream Authorization value with its server-owned credential. |
+| `authorized`, `trusted-identity` | Exposure uses a verified or pre-authenticated identity for the bound Grant decision, then sends only server-owned trusted identity headers to the private upstream. |
 
 Authentication is not exclusively obtained from Grant. `CredentialMode`
 (`rauthy`, `pocketbase`, `goauthy`) describes how Exposure extracts untrusted
 identity hints for Grant; parsing a JWT is not signature verification. Grant
 remains the authorization authority and validates the supplied identity before
 allowing protected requests.
+
+The opt-in `verified` mode authenticates through deployment-local verifier
+profiles before calling Grant over the trusted identity wire; it sends only the
+original credential's digest, not the token. Existing provider-specific modes
+remain unchanged. See [verified credentials](docs/verified-credentials.md).
 
 Auth upstreams are ordinary providers. Their `public_authn` routes are explicitly
 registered method/path contracts with bounded query/body/response policies and
@@ -110,7 +116,8 @@ Set `EXPOSURE_PROXY_ENABLED=true` and supply:
 - `EXPOSURE_PROVIDER_ORIGIN`: fixed provider HTTP(S) origin.
 - `EXPOSURE_EXPECTED_CATALOG_DIGEST`: reviewed active catalog digest.
 - `EXPOSURE_GRANT_APP_AUTH_KEY`, `EXPOSURE_AUTHN_LIMITER_KEY`: server secrets.
-- `EXPOSURE_PROVIDER_AUTHORIZATION_MODE`: `forward-user` or `service-token`.
+- `EXPOSURE_PROVIDER_AUTHORIZATION_MODE`: `forward-user`, `service-token` or
+  `trusted-identity` (requires `verified` or `trusted` credentials).
 - `EXPOSURE_PROVIDER_TOKEN_FILE`: private file containing the complete raw
   upstream Authorization value, required only for `service-token` mode.
 - `EXPOSURE_CREDENTIAL_MODE=trusted`: trusted gateway mode for pre-authenticated
@@ -289,3 +296,9 @@ require both `EXPOSURE_GRANT_GRPC_CA_FILE` and
 The configured dependency timeout applies to each call. There is no gRPC to
 HTTP fallback or application-level retry. grpc-go may transparently retry an
 attempt known not to have reached the server application.
+
+### Verified credential boundary and scoped adapters
+
+See [verified profiles and the scoped backend protocol](docs/verified-credentials.md)
+for authentication outside Grant, online revocation, trusted identity forwarding,
+service-token replacement and receipt-bound JSON scope transport.
