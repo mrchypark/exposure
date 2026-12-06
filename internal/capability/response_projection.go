@@ -11,12 +11,29 @@ import (
 )
 
 type responseProjectionPolicy struct {
-	RecordPointer      *string  `json:"recordPointer,omitempty"`
-	ListItemsPointer   *string  `json:"listItemsPointer,omitempty"`
-	Fields             []string `json:"fields"`
-	InternalScopeField string   `json:"internalScopeField,omitempty"`
-	EnvelopeFields     []string `json:"envelopeFields,omitempty"`
-	QueryParameter     string   `json:"queryParameter,omitempty"`
+	RecordPointer      *string                 `json:"recordPointer,omitempty"`
+	ListItemsPointer   *string                 `json:"listItemsPointer,omitempty"`
+	Fields             []string                `json:"fields"`
+	InternalScopeField string                  `json:"internalScopeField,omitempty"`
+	EnvelopeFields     []string                `json:"envelopeFields,omitempty"`
+	QueryParameter     string                  `json:"queryParameter,omitempty"`
+	FieldVisibility    []fieldVisibilityPolicy `json:"fieldVisibility,omitempty"`
+}
+
+type fieldVisibilityPolicy struct {
+	Field        string `json:"field"`
+	PublicField  string `json:"publicField"`
+	SubjectField string `json:"subjectField"`
+}
+
+func (p *fieldVisibilityPolicy) UnmarshalJSON(b []byte) error {
+	type wire fieldVisibilityPolicy
+	var out wire
+	if err := strictPolicyObject(b, &out); err != nil {
+		return err
+	}
+	*p = fieldVisibilityPolicy(out)
+	return nil
 }
 
 func (p *responseProjectionPolicy) UnmarshalJSON(b []byte) error {
@@ -56,6 +73,18 @@ func validateResponseProjection(c capability) error {
 	writeRoot := (c.Method == "POST" || c.Method == "PATCH") && c.Request.Body == "json" && c.Request.FieldConstraints != nil && p.RecordPointer != nil && *p.RecordPointer == "" && p.ListItemsPointer == nil && len(p.EnvelopeFields) == 0
 	if (!writeRoot && (c.Method != "GET" || c.Request.Body != "none")) || c.AccessMode != "authorized" || c.Request.Authorization != "service-token" || c.Resource == nil || c.Batch != nil || c.ResponseAuthorization != nil || (p.RecordPointer == nil) == (p.ListItemsPointer == nil) || len(p.Fields) == 0 {
 		return errors.New("invalid response projection policy")
+	}
+	if p.FieldVisibility != nil {
+		if c.Method != "GET" || c.Request.Body != "none" || len(p.FieldVisibility) == 0 || len(p.FieldVisibility) > 64 {
+			return errors.New("invalid field visibility policy")
+		}
+		previous := ""
+		for _, rule := range p.FieldVisibility {
+			if !projectionPath(rule.Field) || !projectionPath(rule.PublicField) || !projectionPath(rule.SubjectField) || strings.Count(rule.Field, ".") >= 16 || strings.Count(rule.PublicField, ".") >= 16 || strings.Count(rule.SubjectField, ".") >= 16 || rule.Field <= previous || !slices.Contains(p.Fields, rule.Field) {
+				return errors.New("invalid field visibility paths")
+			}
+			previous = rule.Field
+		}
 	}
 	if p.RecordPointer != nil {
 		if *p.RecordPointer != "" || len(p.EnvelopeFields) != 0 {
@@ -133,6 +162,9 @@ func requestedProjection(raw string, c capability) ([]string, error) {
 				return nil, errors.New("invalid field selection")
 			}
 			selected = strings.Split(input[0], ",")
+			for i := range selected {
+				selected[i] = strings.TrimSpace(selected[i])
+			}
 		}
 	}
 	seen := map[string]bool{}
@@ -170,6 +202,13 @@ func projectionQuery(raw string, c capability, conditions *resolvedDataCondition
 			}
 		}
 	}
+	for _, rule := range c.ResponseProjection.FieldVisibility {
+		for _, field := range []string{rule.PublicField, rule.SubjectField} {
+			if !slices.Contains(selected, field) {
+				selected = append(selected, field)
+			}
+		}
+	}
 	slices.Sort(selected)
 	return replaceQueryParameter(raw, parameter, strings.Join(selected, ","))
 }
@@ -179,6 +218,9 @@ func projectResponse(data []byte, c capability, raw string, proof *projectionRec
 	fail := errors.New("invalid projected response")
 	if p == nil {
 		return data, nil
+	}
+	if len(p.FieldVisibility) > 0 && (proof == nil || proof.verifiedSubject == "") {
+		return nil, fail
 	}
 	if !utf8.Valid(data) || rejectDuplicateJSONKeys(data) != nil {
 		return nil, fail
@@ -217,7 +259,24 @@ func projectResponse(data []byte, c capability, raw string, proof *projectionRec
 				return nil, fail
 			}
 		}
-		return projectJSONFields(record, selected)
+		fields := selected
+		for _, rule := range p.FieldVisibility {
+			var public bool
+			var subject string
+			_ = json.Unmarshal(projectionValue(record, rule.PublicField), &public)
+			_ = json.Unmarshal(projectionValue(record, rule.SubjectField), &subject)
+			if public || subject != "" && subject == proof.verifiedSubject {
+				continue
+			}
+			visible := make([]string, 0, len(fields))
+			for _, field := range fields {
+				if field != rule.Field && !strings.HasPrefix(field, rule.Field+".") {
+					visible = append(visible, field)
+				}
+			}
+			fields = visible
+		}
+		return projectJSONFields(record, fields)
 	}
 	if p.RecordPointer != nil {
 		return projectRecord(data)
@@ -247,6 +306,21 @@ func projectResponse(data []byte, c capability, raw string, proof *projectionRec
 		return nil, err
 	}
 	return json.Marshal(envelope)
+}
+
+func projectionValue(record map[string]json.RawMessage, path string) json.RawMessage {
+	for {
+		root, rest, deep := strings.Cut(path, ".")
+		value := record[root]
+		if !deep {
+			return value
+		}
+		record = nil
+		if strictJSON(value, &record) != nil || record == nil {
+			return nil
+		}
+		path = rest
+	}
 }
 
 // Copy exact native values, traversing only declared object paths, never query semantics.

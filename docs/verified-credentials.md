@@ -166,3 +166,134 @@ identity-provider roles. Union and capability digests, actual query/body/method/
 path and header absence remain decision-bound. Verified credential expiry still
 shortens the lease before forwarding. Required and explicit orgless modes retain
 their existing meanings.
+
+## Mixed service-token provider with original-user facade
+
+An existing verified `service-token` provider can keep native read/write routes
+and a read-only facade in the SAME catalog and Proxy instance. Optionally set
+`EXPOSURE_FORWARDED_AUTHORIZATION_HEADER=X-Original-Credential` to a fixed
+nonreserved X-prefixed deployment header AND
+`EXPOSURE_FORWARDED_AUTHORIZATION_CAPABILITIES=directory.read,native.compose`
+to an exact capability-ID CSV. Both are required when enabled; both unset changes
+nothing. This option is valid ONLY for verified credentials with service-token
+upstream authorization. The CSV is at most 33 KiB, with 1..64 unique nonempty IDs
+of at most 256 bytes each; whitespace aliases and wildcards are rejected.
+The existing `EXPOSURE_PROVIDER_TOKEN_FILE` still authenticates every backend
+request through Authorization. No additional provider, ingress secret or catalog
+authorization mode is needed.
+
+ONLY startup-selected capability IDs receive the exact original Authorization
+in this separate header, after original verification and the bound Grant receipt
+check. Every selected ID must match exactly one enabled authorized service-token
+GET with responseProjection in the pinned catalog; unknown, disabled, ambiguous,
+non-GET or unprojected selections reject catalog admission. IDs compare exactly,
+without case folding or wildcard matching. Static and dynamic projected GET
+composition can be selected; unselected GETs, mutations and unprojected routes
+do NOT receive it. Field visibility does not authorize credential forwarding.
+This is deployment-owned credential transport, not a new Grant action policy.
+Do NOT add the credential header to request.forwardHeaders: the native client
+header safelist remains closed and unchanged. Visibility
+still uses the verified namespaced original subject, never the backend service
+identity. Header values
+retain the original verifier's bounds (including Bearer/raw scheme); the static
+512-byte provider-token-header value limit is not applied to the original bearer.
+
+Caller-supplied instances, duplicates and Connection aliases are rejected. The
+header is removed before server-owned injection, suppressed from all responses
+even if catalog-forwarded, and credential-carrying facade hops never redirect.
+Reserved identity, organization, scope, correlation and Grant/Exposure/forwarded
+headers cannot be selected. All existing catalog/query admission and native
+read/write behavior remains in force; this adds no email filter/sort permission.
+
+The private facade uses its backend's native privileged authentication middleware
+on Authorization (for PocketBase, RequireSuperuserAuth). It treats the separate
+original credential as opaque and forwards it to the second verified Exposure;
+it receives no Grant proof, gateway key, ACL interpreter or new JWT from this
+feature. The backend owner must enforce native ingress authentication and prevent
+direct public unmasked access. Second-hop trusted-identity plus provider app-key
+configuration below remains independent and unchanged.
+
+### Serving a subset of one immutable catalog
+
+`EXPOSURE_ENABLED_CAPABILITIES` optionally selects exact capability IDs as a
+startup CSV (at most 33 KiB, unique nonempty tokens of at most 256 bytes each).
+Unset or empty preserves the existing ALL behavior. Whitespace, case aliases,
+wildcards, duplicate IDs, unknown IDs, ambiguous IDs and disabled IDs are not
+accepted. Underscores in native IDs remain valid. The number selected cannot
+exceed the actual catalog length; there is no invented native catalog-count limit.
+
+Both instances keep the FULL catalog and its original digest. Schema, contract
+digests, full catalog digest, route conflicts and cross-capability metadata are
+validated for ALL entries. Only selected routes enter the local routing index
+and instance-specific upstream-mode, scope-transport and response-size checks.
+Selected modes must still match. Unserved routes return 404 without a Grant
+decision or backend dispatch; selected batches must also select every allowed
+child. Forwarded-authorization IDs must be a subset of the serving selection.
+Receipts remain bound to the original full catalog, never a sliced digest.
+
+For a shared catalog containing service-token native routes plus a private
+trusted-identity selector, the root selects the native IDs, while the selector
+instance selects only its private POST capability ID. Provider IDs, actions,
+catalog wire schema and permission namespace do not change. This startup choice
+partitions serving; it grants no authorization and adds no upstream modes.
+
+## Private native provider authentication
+
+For a second verified Exposure instance fronting a private native Grant POST,
+use `authorization=trusted-identity`, JSON body and the existing verified
+profiles/gateway configuration. Set
+`EXPOSURE_PROVIDER_TOKEN_HEADER=X-Grant-App-Auth-Key` and
+`EXPOSURE_PROVIDER_TOKEN_FILE` to its fixed private provider app-key file. This
+one reserved configured header is permitted only in verified trusted-identity
+mode; a nonempty valid UTF-8 provider token of at most 512 bytes is required.
+The existing writer independently adds gateway key, verified namespaced
+subject and client ID; Authorization is removed. Configure the catalog to forward
+`content-type` for JSON. These provider app credentials are independent of the
+learner `EXPOSURE_GRANT_APP_AUTH_KEY`. Caller Grant/Exposure assertions and Connection
+aliases are rejected, and configured-header backend hops never follow redirects.
+Native Grant still owns action/resource binding and complete server-derived
+selection authority; a coarse allow plus shared-org enumeration is insufficient.
+The private caller must fix native `scope=static` for the checked detail resource
+or `scope=full` for the complete checked row scope; public callers cannot choose
+an arbitrary action/resource/scope tuple or supply authority IDs.
+
+### Generic per-record visibility
+
+Append the optional typed `fieldVisibility` array after `queryParameter`:
+
+```json
+{"recordPointer":"","fields":["contact","id"],"fieldVisibility":[{"field":"contact","publicField":"flags.public","subjectField":"identity.subject"}]}
+```
+
+There must be 1..64 entries in sorted unique target order. Each entry has exactly
+`field`, `publicField`, `subjectField`, in that typed order; paths are ordinary
+dot-separated projection paths, at most 512 bytes and 16 segments. Targets must
+be exact entries in `fields`; allowed parent/descendant overlaps are rejected.
+Catalog paths remain strict, without whitespace aliases. Unknown/duplicate/case
+aliased keys and null entries/fields are rejected. The optional metadata follows
+the existing capability/catalog digest and receipt path. Omission preserves old
+wire contracts, static service-token reads and write projections.
+
+For each raw record, before final projection, a target is visible only if its
+configured public path is exactly boolean true OR its configured subject path
+is a nonempty string equal to the independently verified **namespaced original
+subject** (`subjectPrefix + verified subject claim`). Missing, null, scalar-parent,
+array, object and other wrong-type helpers confer no visibility. A service
+account, bare legacy ID, internal Grant ID or another realm's same bare ID cannot
+stand in for that original subject. Dynamic policy is only for verified,
+service-token GET capabilities. This policy is read-only; native
+membership scope checks remain unchanged and cannot be bypassed by forwarding.
+
+Upstream projection retains visibility/identity helpers until evaluation. Final
+projection strips them unless explicitly allowed and selected. Gates also apply
+to selected descendants of a target; envelope values and native JSON numbers
+remain unchanged. Client comma selections trim whitespace around entries (e.g.
+`id, name, conditions`), not within paths; duplicates remain invalid.
+
+Visibility is not query admission. Application catalogs must reject unallowed
+filter/sort selectors before dispatch, inspecting each OR arm where applicable.
+This extension adds no global email filter/sort permission. Ordinary-user
+public/self email masking is appropriate when the source manageRule is null;
+other realms' rules do not create an exception. Cross-service native endpoint,
+complete eligibility, imported identity mapping and deployment isolation require
+separate integration qualification.

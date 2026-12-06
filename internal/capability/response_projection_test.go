@@ -145,3 +145,18 @@ func TestResponseProjectionQueryParameterAndScopeCompatibility(t *testing.T) {
 		t.Fatal("constant resource used as row identity proof")
 	}
 }
+
+func TestResponseProjectionCommaWhitespace(t *testing.T) {
+	c := visibilityCapability()
+	c.ResponseProjection.Fields = []string{"conditions", "id", "name"}
+	c.ResponseProjection.QueryParameter = "fields"
+	selected, err := requestedProjection("fields=id%2C+name%2C+conditions", c)
+	if err != nil || strings.Join(selected, ",") != "id,name,conditions" {
+		t.Fatal("existing spaced comma selection rejected", selected, err)
+	}
+	for _, raw := range []string{"fields=id%2C+id", "fields=id%2C+na+me", "fields=conditions.+name", "fields=id%2C+"} {
+		if _, err := requestedProjection(raw, c); err == nil {
+			t.Fatal("invalid spaced selection admitted", raw)
+		}
+	}
+}

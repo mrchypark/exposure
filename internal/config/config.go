@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +34,10 @@ type ProxyConfig struct {
 	CredentialVerifiersFile                                            string
 	AuthorizationContext                                               bool
 	AuthorizationMode, UpstreamToken                                   string
+	UpstreamTokenHeader                                                string
+	ForwardedAuthorizationHeader                                       string
+	ForwardedAuthorizationCapabilities                                 []string
+	EnabledCapabilities                                                []string
 	Enabled                                                            bool
 	DataAddr, AdminAddr                                                string
 	ProviderID, PepClientID, Origin, ExpectedCatalogDigest, AppAuthKey string
@@ -79,11 +84,13 @@ func Load() (Config, error) {
 		}
 	}
 	c.Proxy = ProxyConfig{
-		CredentialVerifiersFile: os.Getenv("EXPOSURE_CREDENTIAL_VERIFIERS_FILE"),
-		AuthorizationContext:    os.Getenv("EXPOSURE_AUTHORIZATION_CONTEXT") == "true",
-		AuthorizationMode:       os.Getenv("EXPOSURE_PROVIDER_AUTHORIZATION_MODE"),
-		Enabled:                 os.Getenv("EXPOSURE_PROXY_ENABLED") == "true",
-		DataAddr:                env("EXPOSURE_DATA_ADDR", ":8082"), AdminAddr: env("EXPOSURE_ADMIN_ADDR", c.ListenAddr),
+		CredentialVerifiersFile:      os.Getenv("EXPOSURE_CREDENTIAL_VERIFIERS_FILE"),
+		AuthorizationContext:         os.Getenv("EXPOSURE_AUTHORIZATION_CONTEXT") == "true",
+		AuthorizationMode:            os.Getenv("EXPOSURE_PROVIDER_AUTHORIZATION_MODE"),
+		UpstreamTokenHeader:          os.Getenv("EXPOSURE_PROVIDER_TOKEN_HEADER"),
+		ForwardedAuthorizationHeader: os.Getenv("EXPOSURE_FORWARDED_AUTHORIZATION_HEADER"),
+		Enabled:                      os.Getenv("EXPOSURE_PROXY_ENABLED") == "true",
+		DataAddr:                     env("EXPOSURE_DATA_ADDR", ":8082"), AdminAddr: env("EXPOSURE_ADMIN_ADDR", c.ListenAddr),
 		ProviderID: os.Getenv("EXPOSURE_PROVIDER_ID"), PepClientID: os.Getenv("EXPOSURE_PEP_CLIENT_ID"),
 		Origin: os.Getenv("EXPOSURE_PROVIDER_ORIGIN"), ExpectedCatalogDigest: os.Getenv("EXPOSURE_EXPECTED_CATALOG_DIGEST"),
 		AppAuthKey: os.Getenv("EXPOSURE_GRANT_APP_AUTH_KEY"), AuthnLimiterKey: os.Getenv("EXPOSURE_AUTHN_LIMITER_KEY"),
@@ -94,6 +101,14 @@ func Load() (Config, error) {
 		TrustedGatewayKey: os.Getenv("EXPOSURE_TRUSTED_GATEWAY_KEY"), TrustedSubjectHeader: os.Getenv("EXPOSURE_TRUSTED_SUBJECT_HEADER"), TrustedAudience: os.Getenv("EXPOSURE_TRUSTED_AUDIENCE"), TrustedClientID: os.Getenv("EXPOSURE_TRUSTED_CLIENT_ID"),
 		MaxRequestBytes: int64(c.MaxResponseBytes), MaxResponseBytes: int64(c.MaxResponseBytes),
 		PublicAuthnGlobalCapacity: 64, PublicAuthnPeerCapacity: 8, PublicAuthnGlobalRefill: time.Second, PublicAuthnPeerRefill: time.Second,
+	}
+	c.Proxy.ForwardedAuthorizationCapabilities, err = capabilityIDsCSV(os.Getenv("EXPOSURE_FORWARDED_AUTHORIZATION_CAPABILITIES"))
+	if err != nil {
+		return Config{}, err
+	}
+	c.Proxy.EnabledCapabilities, err = capabilityIDsCSV(os.Getenv("EXPOSURE_ENABLED_CAPABILITIES"))
+	if err != nil {
+		return Config{}, err
 	}
 	if v := os.Getenv("EXPOSURE_MAX_REQUEST_BYTES"); v != "" {
 		n, parseErr := strconv.ParseInt(v, 10, 64)
@@ -196,6 +211,34 @@ func Load() (Config, error) {
 }
 
 func (c ProxyConfig) ValidateUpstreamAuthorization() error {
+	if err := validateCapabilityIDs(c.EnabledCapabilities); err != nil {
+		return err
+	}
+	if err := validateCapabilityIDs(c.ForwardedAuthorizationCapabilities); err != nil {
+		return err
+	}
+	if c.ForwardedAuthorizationHeader != "" || len(c.ForwardedAuthorizationCapabilities) != 0 {
+		header := strings.ToLower(c.ForwardedAuthorizationHeader)
+		if len(c.ForwardedAuthorizationCapabilities) == 0 || len(c.ForwardedAuthorizationCapabilities) > 64 || c.CredentialMode != "verified" || c.AuthorizationMode != "service-token" || !validTrustedSubjectHeader(c.ForwardedAuthorizationHeader) || !strings.HasPrefix(header, "x-") || header == strings.ToLower(c.TrustedSubjectHeaderName()) || header == "x-authz-scope" || header == "x-correlation-id" || strings.HasPrefix(header, "x-grant-") || strings.HasPrefix(header, "x-exposure-") || strings.HasPrefix(header, "x-forwarded-") || strings.EqualFold(c.ForwardedAuthorizationHeader, c.UpstreamTokenHeader) {
+			return fmt.Errorf("invalid forwarded authorization header configuration")
+		}
+		for _, id := range c.ForwardedAuthorizationCapabilities {
+			if len(c.EnabledCapabilities) > 0 && !slices.Contains(c.EnabledCapabilities, id) {
+				return fmt.Errorf("forwarded authorization capability is not enabled")
+			}
+		}
+	}
+	if c.UpstreamTokenHeader != "" {
+		header := strings.ToLower(c.UpstreamTokenHeader)
+		grantAppKey := header == "x-grant-app-auth-key"
+		if c.CredentialMode != "verified" || c.AuthorizationMode != "trusted-identity" || (!validTrustedSubjectHeader(c.UpstreamTokenHeader) && !grantAppKey) || !strings.HasPrefix(header, "x-") || header == strings.ToLower(c.TrustedSubjectHeaderName()) || header == "x-authz-scope" || header == "x-correlation-id" || strings.HasPrefix(header, "x-exposure-") || strings.HasPrefix(header, "x-forwarded-") || strings.HasPrefix(header, "x-grant-") && !grantAppKey {
+			return fmt.Errorf("invalid provider token header configuration")
+		}
+		if !validTrustedToken(c.UpstreamToken) {
+			return fmt.Errorf("provider token header requires a raw provider token")
+		}
+		return nil
+	}
 	if c.AuthorizationMode == "service-token" {
 		if c.UpstreamToken == "" || strings.ContainsAny(c.UpstreamToken, " \t\r\n") {
 			return fmt.Errorf("service-token mode requires a raw provider token")
@@ -205,6 +248,30 @@ func (c ProxyConfig) ValidateUpstreamAuthorization() error {
 	}
 	if c.AuthorizationMode == "trusted-identity" && c.CredentialMode != "verified" && c.CredentialMode != "trusted" {
 		return fmt.Errorf("trusted identity upstream requires verified or trusted credentials")
+	}
+	return nil
+}
+
+func capabilityIDsCSV(raw string) ([]string, error) {
+	if len(raw) > 33<<10 {
+		return nil, fmt.Errorf("capability list exceeds limit")
+	}
+	if raw == "" {
+		return nil, nil
+	}
+	ids := strings.Split(raw, ",")
+	return ids, validateCapabilityIDs(ids)
+}
+
+func validateCapabilityIDs(ids []string) error {
+	seen := map[string]bool{}
+	size := 0
+	for _, id := range ids {
+		size += len(id) + 1
+		if size > (33<<10)+1 || len(id) > 256 || !validTrustedToken(id) || strings.ContainsAny(id, ",*?[]") || seen[id] {
+			return fmt.Errorf("invalid capability list")
+		}
+		seen[id] = true
 	}
 	return nil
 }

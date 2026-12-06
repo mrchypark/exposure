@@ -12,9 +12,11 @@ import (
 const nativeMembershipTransport = "native-query-membership"
 
 type projectionReceipt struct {
-	resourceID string
-	scope      *recordScope
-	mutation   *mutationProof
+	resourceID      string
+	verifiedSubject string
+	originalAuth    string
+	scope           *recordScope
+	mutation        *mutationProof
 }
 type projectionReceiptKey struct{}
 

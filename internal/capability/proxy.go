@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -196,6 +197,7 @@ type Proxy struct {
 	sem       chan struct{}
 	mu        sync.RWMutex
 	active    *catalog
+	routes    []capability
 	limiter   *authnLimiter
 }
 
@@ -269,11 +271,25 @@ func (p *Proxy) acceptCatalog(b []byte) error {
 	if err := p.validateCatalog(&c); err != nil {
 		return err
 	}
+	var routes []capability
+	if len(p.cfg.EnabledCapabilities) > 0 {
+		for _, cap := range c.Capabilities {
+			if cap.Enabled && p.capabilitySelected(cap.CapabilityID) {
+				routes = append(routes, cap)
+			}
+		}
+	}
 	p.mu.Lock()
 	p.active = &c
+	p.routes = routes
 	p.mu.Unlock()
 	return nil
 }
+
+func (p *Proxy) capabilitySelected(id string) bool {
+	return len(p.cfg.EnabledCapabilities) == 0 || slices.Contains(p.cfg.EnabledCapabilities, id)
+}
+
 func (p *Proxy) validateCatalog(c *catalog) error {
 	if c.AuthorizationMode == "user" {
 		if c.PepPolicyRevision <= 0 || (p.cfg.CredentialMode != "goauthy" && p.cfg.CredentialMode != "trusted" && p.cfg.CredentialMode != "verified") {
@@ -295,18 +311,62 @@ func (p *Proxy) validateCatalog(c *catalog) error {
 	if err != nil || !exp.After(time.Now().UTC()) {
 		return errors.New("catalog expired")
 	}
+	if len(p.cfg.EnabledCapabilities) > len(c.Capabilities) {
+		return errors.New("enabled capability count exceeds catalog")
+	}
+	for _, id := range p.cfg.EnabledCapabilities {
+		found := false
+		for _, cap := range c.Capabilities {
+			if cap.CapabilityID != id {
+				continue
+			}
+			if found || !cap.Enabled {
+				return errors.New("invalid enabled capability binding")
+			}
+			found = true
+		}
+		if !found {
+			return errors.New("unknown enabled capability")
+		}
+	}
+	for _, id := range p.cfg.ForwardedAuthorizationCapabilities {
+		found := false
+		for _, cap := range c.Capabilities {
+			if cap.CapabilityID != id {
+				continue
+			}
+			if found || !cap.Enabled || cap.AccessMode != "authorized" || cap.Method != http.MethodGet || cap.Request.Authorization != "service-token" || cap.ResponseProjection == nil {
+				return errors.New("invalid forwarded authorization capability binding")
+			}
+			found = true
+		}
+		if !found {
+			return errors.New("unknown forwarded authorization capability")
+		}
+	}
 	seen := map[string]bool{}
 	for _, cap := range c.Capabilities {
+		selected := p.capabilitySelected(cap.CapabilityID)
 		if cap.OrganizationContext == "resolved" && c.PepPolicyRevision <= 0 {
 			return errors.New("resolved contexts require versioned PEP policy")
 		}
-		if cap.RecordScope != nil && cap.RecordScope.Transport == "header-json" && !p.cfg.AuthorizationContext {
+		if selected && cap.RecordScope != nil && cap.RecordScope.Transport == "header-json" && !p.cfg.AuthorizationContext {
 			return errors.New("header scope requires backend authorization context")
 		}
-		if p.cfg.AuthorizationContext && cap.RecordScope != nil && cap.RecordScope.Transport != "header-json" {
+		if selected && p.cfg.AuthorizationContext && cap.RecordScope != nil && cap.RecordScope.Transport != "header-json" {
 			return errors.New("backend authorization context requires header-json scope transport")
 		}
-		if cap.Enabled {
+		if cap.Enabled && selected {
+			if cap.Batch != nil {
+				for _, id := range cap.Batch.AllowedCapabilityIDs {
+					if !p.capabilitySelected(id) {
+						return errors.New("batch child capability is not enabled")
+					}
+				}
+			}
+			if cap.ResponseProjection != nil && len(cap.ResponseProjection.FieldVisibility) > 0 && p.cfg.CredentialMode != "verified" {
+				return errors.New("field visibility requires verified original credentials")
+			}
 			identity := p.cfg.AuthorizationMode == "trusted-identity"
 			if identity && (cap.AccessMode != "authorized" || cap.Request.Authorization != "trusted-identity") || !identity && cap.Request.Authorization == "trusted-identity" {
 				return errors.New("catalog upstream identity mode mismatch")
@@ -316,7 +376,7 @@ func (p *Proxy) validateCatalog(c *catalog) error {
 				return errors.New("catalog upstream authorization mode mismatch")
 			}
 		}
-		if err := validateCapability(cap); err != nil || cap.Response.MaxBytes > uint64(p.cfg.MaxResponseBytes) {
+		if err := validateCapability(cap); err != nil || selected && cap.Response.MaxBytes > uint64(p.cfg.MaxResponseBytes) {
 			if err == nil {
 				err = errors.New("capability response exceeds configured bound")
 			}
@@ -503,13 +563,17 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.RLock()
 	c := p.active
+	routes := c.Capabilities
+	if len(p.cfg.EnabledCapabilities) > 0 {
+		routes = p.routes
+	}
 	p.mu.RUnlock()
-	cap, captures := findCapability(c.Capabilities, r.Method, r.URL.EscapedPath())
+	cap, captures := findCapability(routes, r.Method, r.URL.EscapedPath())
 	if cap == nil {
 		errorJSON(w, 404, "not_found")
 		return
 	}
-	if connectionNominatedAny(r.Header) || hasAlternateCredential(r) || len(r.Header.Values("X-Authz-Scope")) != 0 {
+	if connectionNominatedAny(r.Header) || hasAlternateCredential(r) || len(r.Header.Values("X-Authz-Scope")) != 0 || p.cfg.UpstreamTokenHeader != "" && len(r.Header.Values(p.cfg.UpstreamTokenHeader)) != 0 || p.cfg.ForwardedAuthorizationHeader != "" && len(r.Header.Values(p.cfg.ForwardedAuthorizationHeader)) != 0 {
 		errorJSON(w, 422, "invalid_request")
 		return
 	}
@@ -1224,6 +1288,10 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	*authorizedUntil = expiry
 	if proof, ok := r.Context().Value(projectionReceiptKey{}).(*projectionReceipt); ok {
 		proof.scope = d.RecordScope
+		if p.cfg.CredentialMode == "verified" {
+			proof.verifiedSubject = subject
+			proof.originalAuth = auth
+		}
 	}
 	if p.cfg.AuthorizationContext {
 		a, ok := r.Context().Value(backendAuthorizationKey{}).(*backendAuthorization)
@@ -1259,6 +1327,16 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	}
 	req.Header = headers.Clone()
 	req.Header.Del("X-Authz-Scope")
+	req.Header.Del(p.cfg.ForwardedAuthorizationHeader)
+	forwardOriginal := p.cfg.ForwardedAuthorizationHeader != "" && cap.AccessMode == "authorized" && cap.Method == http.MethodGet && cap.ResponseProjection != nil && slices.Contains(p.cfg.ForwardedAuthorizationCapabilities, cap.CapabilityID)
+	if forwardOriginal {
+		proof, _ := r.Context().Value(projectionReceiptKey{}).(*projectionReceipt)
+		if proof == nil || proof.verifiedSubject == "" || proof.originalAuth == "" || proof.originalAuth != r.Header.Get("Authorization") {
+			errorJSON(w, 502, "dependency_unavailable")
+			return
+		}
+		req.Header.Set(p.cfg.ForwardedAuthorizationHeader, proof.originalAuth)
+	}
 	if p.cfg.AuthorizationContext && cap.AccessMode == "authorized" {
 		a, ok := r.Context().Value(backendAuthorizationKey{}).(*backendAuthorization)
 		if !ok || a.SchemaVersion != 1 {
@@ -1301,6 +1379,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		} else {
 			req.Header.Set("Authorization", r.Header.Get("Authorization"))
 		}
+		if p.cfg.UpstreamTokenHeader != "" {
+			req.Header.Set(p.cfg.UpstreamTokenHeader, p.cfg.UpstreamToken)
+		}
 	}
 	req.Header.Set("X-Correlation-ID", randomBinding())
 	if expiry, ok := r.Context().Value(authorizationExpiryKey{}).(time.Time); ok && !expiry.After(time.Now()) {
@@ -1314,7 +1395,13 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			return
 		}
 	}
-	resp, err := p.http.Do(req)
+	client := p.http
+	if p.cfg.UpstreamTokenHeader != "" || forwardOriginal {
+		fixed := *client
+		fixed.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &fixed
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if cap.Method != http.MethodGet && cap.Method != http.MethodHead && cap.Method != http.MethodOptions {
 			// net/http cannot reliably tell a caller whether a buffered write made
@@ -1410,7 +1497,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	}
 	for n, vs := range resp.Header {
 		cn := http.CanonicalHeaderKey(n)
-		if allowed[cn] && (cn == "Content-Length" || !forbiddenHeader(cn)) && !strings.HasPrefix(strings.ToLower(cn), "x-forwarded-") {
+		if allowed[cn] && (cn == "Content-Length" || !forbiddenHeader(cn)) && !strings.HasPrefix(strings.ToLower(cn), "x-forwarded-") && !strings.EqualFold(cn, p.cfg.ForwardedAuthorizationHeader) {
 			for _, v := range vs {
 				w.Header().Add(cn, v)
 			}
