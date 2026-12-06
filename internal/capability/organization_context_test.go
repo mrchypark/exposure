@@ -46,6 +46,11 @@ func TestOrganizationContextIsGenericAndDecisionBound(t *testing.T) {
 		{name: "malformed bearer", policy: "optional", credential: "malformed", status: 401},
 		{name: "optional empty organization", policy: "optional", credential: "valid", orgs: []string{""}, status: 401},
 		{name: "optional duplicate organization", policy: "optional", credential: "valid", orgs: []string{"one", "two"}, status: 422},
+		{name: "resolved absent organization", policy: "resolved", credential: "valid", allow: true, status: 200, decisions: 1, upstream: 1},
+		{name: "resolved explicit organization retained", policy: "resolved", credential: "valid", orgs: []string{"tenant-one"}, allow: true, status: 200, decisions: 1, upstream: 1},
+		{name: "resolved empty organization denied", policy: "resolved", credential: "valid", orgs: []string{""}, status: 401},
+		{name: "resolved whitespace organization denied", policy: "resolved", credential: "valid", orgs: []string{" "}, status: 401},
+		{name: "resolved duplicate organization denied", policy: "resolved", credential: "valid", orgs: []string{"one", "two"}, status: 422},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var decisions, upstream atomic.Int64
@@ -71,6 +76,10 @@ func TestOrganizationContextIsGenericAndDecisionBound(t *testing.T) {
 			}))
 			defer origin.Close()
 			cat := organizationPolicyCatalog(organizationPolicyCapability(tc.policy))
+			if tc.policy == "resolved" {
+				cat.AuthorizationMode, cat.PepPolicyRevision = "application", 1
+				cat.CatalogDigest = catalogDigest(cat)
+			}
 			grant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if strings.HasPrefix(r.URL.Path, "/api/v2/http-capabilities/catalog/") {
 					_ = json.NewEncoder(w).Encode(cat)
@@ -88,7 +97,16 @@ func TestOrganizationContextIsGenericAndDecisionBound(t *testing.T) {
 					in["contractDigest"] = "sha256:" + strings.Repeat("f", 64)
 				}
 				allow := tc.allow
-				echoDecisionMap(t, &allow, in, "self", "identity.enroll")(w, r)
+				if tc.policy == "resolved" {
+					rec := httptest.NewRecorder()
+					echoDecisionMap(t, &allow, in, "self", "identity.enroll")(rec, r)
+					var out map[string]any
+					_ = json.Unmarshal(rec.Body.Bytes(), &out)
+					out["wireVersion"], out["pepPolicyRevision"] = 2, 1
+					_ = json.NewEncoder(w).Encode(out)
+				} else {
+					echoDecisionMap(t, &allow, in, "self", "identity.enroll")(w, r)
+				}
 			}))
 			defer grant.Close()
 			p, err := New(config.ProxyConfig{ProviderID: cat.ProviderID, PepClientID: cat.PepClientID, Origin: origin.URL, ExpectedCatalogDigest: cat.CatalogDigest, AuthorizationMode: "forward-user", MaxRequestBytes: 1024, MaxResponseBytes: 1024}, grant.URL, origin.Client(), 1)

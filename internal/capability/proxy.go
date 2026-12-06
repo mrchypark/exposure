@@ -22,11 +22,13 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/mrchypark/exposure/internal/config"
@@ -71,7 +73,11 @@ func (c *catalog) UnmarshalJSON(b []byte) error {
 			return errors.New("invalid PEP policy spelling")
 		}
 	}
-	if mode != revision || mode && (out.AuthorizationMode != "user" || out.PepPolicyRevision <= 0) {
+	resolvedApplication := false
+	for _, cap := range out.Capabilities {
+		resolvedApplication = resolvedApplication || out.AuthorizationMode == "application" && cap.OrganizationContext == "resolved"
+	}
+	if mode != revision || mode && (out.AuthorizationMode != "user" && !resolvedApplication || out.PepPolicyRevision <= 0) {
 		return errors.New("invalid PEP policy")
 	}
 	*c = catalog(out)
@@ -96,6 +102,8 @@ type capability struct {
 	Batch                 *batchPolicy                 `json:"batch,omitempty"`
 	ResponseAuthorization *responseAuthorizationPolicy `json:"responseAuthorization,omitempty"`
 	OrganizationContext   string                       `json:"organizationContext,omitempty"`
+	ResponseProjection    *responseProjectionPolicy    `json:"responseProjection,omitempty"`
+	DataConditions        *dataConditionsPolicy        `json:"dataConditions,omitempty"`
 }
 
 // Omission retains the original required-organization contract and digest.
@@ -115,13 +123,23 @@ func (c *capability) UnmarshalJSON(b []byte) error {
 		return err
 	}
 	for key := range fields {
+		if strings.EqualFold(key, "dataConditions") && (key != "dataConditions" || bytes.Equal(bytes.TrimSpace(fields[key]), []byte("null"))) {
+			return errors.New("invalid data conditions spelling or null")
+		}
+		if strings.EqualFold(key, "responseProjection") && (key != "responseProjection" || bytes.Equal(bytes.TrimSpace(fields[key]), []byte("null"))) {
+			return errors.New("invalid response projection spelling or null")
+		}
 		if strings.EqualFold(key, "organizationContext") {
-			if key != "organizationContext" || (out.OrganizationContext != "required" && out.OrganizationContext != "optional") {
+			if key != "organizationContext" || (out.OrganizationContext != "required" && out.OrganizationContext != "optional" && out.OrganizationContext != "resolved") {
 				return errors.New("invalid organization context policy")
 			}
 		}
 	}
-	*c = capability(out)
+	normalized, err := canonicalCapabilityMetadata(capability(out))
+	if err != nil {
+		return err
+	}
+	*c = normalized
 	return nil
 }
 
@@ -146,18 +164,21 @@ type queryPolicy struct {
 	Parameters []queryParam `json:"parameters,omitempty"`
 }
 type queryParam struct {
-	Name     string `json:"name"`
-	Format   string `json:"format"`
-	Required bool   `json:"required"`
-	MaxBytes uint64 `json:"maxBytes,omitempty"`
-	Repeated bool   `json:"repeated,omitempty"`
+	Name             string `json:"name"`
+	Format           string `json:"format"`
+	Required         bool   `json:"required"`
+	MaxBytes         uint64 `json:"maxBytes,omitempty"`
+	Repeated         bool   `json:"repeated,omitempty"`
+	OmitFromUpstream bool   `json:"omitFromUpstream,omitempty"`
 }
 type requestPolicy struct {
-	Body           string   `json:"body"`
-	MaxBytes       uint64   `json:"maxBytes"`
-	ForwardHeaders []string `json:"forwardHeaders"`
-	Authorization  string   `json:"authorization,omitempty"`
-	ContentTypes   []string `json:"contentTypes,omitempty"`
+	Body             string                  `json:"body"`
+	MaxBytes         uint64                  `json:"maxBytes"`
+	ForwardHeaders   []string                `json:"forwardHeaders"`
+	Authorization    string                  `json:"authorization,omitempty"`
+	ContentTypes     []string                `json:"contentTypes,omitempty"`
+	FieldConstraints *fieldConstraintsPolicy `json:"fieldConstraints,omitempty"`
+	ScopeBinding     *scopeBindingPolicy     `json:"scopeBinding,omitempty"`
 }
 type responsePolicy struct {
 	MaxBytes       uint64   `json:"maxBytes"`
@@ -167,15 +188,17 @@ type responsePolicy struct {
 }
 
 type Proxy struct {
-	cfg     config.ProxyConfig
-	grant   string
-	origin  *url.URL
-	http    *http.Client
-	learner *grpcLearner
-	sem     chan struct{}
-	mu      sync.RWMutex
-	active  *catalog
-	limiter *authnLimiter
+	verifiers []credentialProfile
+	cfg       config.ProxyConfig
+	grant     string
+	origin    *url.URL
+	http      *http.Client
+	learner   *grpcLearner
+	sem       chan struct{}
+	mu        sync.RWMutex
+	active    *catalog
+	routes    []capability
+	limiter   *authnLimiter
 }
 
 type tokenBucket struct {
@@ -202,7 +225,14 @@ func New(cfg config.ProxyConfig, grant string, h *http.Client, maxConcurrent int
 	if err != nil {
 		return nil, err
 	}
-	return &Proxy{cfg: cfg, grant: strings.TrimRight(grant, "/"), origin: origin, http: h, sem: make(chan struct{}, maxConcurrent), limiter: &authnLimiter{key: []byte(cfg.AuthnLimiterKey), peers: map[string]tokenBucket{}, globalCapacity: float64(cfg.PublicAuthnGlobalCapacity), peerCapacity: float64(cfg.PublicAuthnPeerCapacity), globalRefill: cfg.PublicAuthnGlobalRefill, peerRefill: cfg.PublicAuthnPeerRefill}}, nil
+	var verifiers []credentialProfile
+	if cfg.CredentialMode == "verified" {
+		verifiers, err = loadCredentialProfiles(cfg.CredentialVerifiersFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Proxy{verifiers: verifiers, cfg: cfg, grant: strings.TrimRight(grant, "/"), origin: origin, http: h, sem: make(chan struct{}, maxConcurrent), limiter: &authnLimiter{key: []byte(cfg.AuthnLimiterKey), peers: map[string]tokenBucket{}, globalCapacity: float64(cfg.PublicAuthnGlobalCapacity), peerCapacity: float64(cfg.PublicAuthnPeerCapacity), globalRefill: cfg.PublicAuthnGlobalRefill, peerRefill: cfg.PublicAuthnPeerRefill}}, nil
 }
 
 // Refresh only replaces a catalog after all immutable bindings were checked.
@@ -241,18 +271,38 @@ func (p *Proxy) acceptCatalog(b []byte) error {
 	if err := p.validateCatalog(&c); err != nil {
 		return err
 	}
+	var routes []capability
+	if len(p.cfg.EnabledCapabilities) > 0 {
+		for _, cap := range c.Capabilities {
+			if cap.Enabled && p.capabilitySelected(cap.CapabilityID) {
+				routes = append(routes, cap)
+			}
+		}
+	}
 	p.mu.Lock()
 	p.active = &c
+	p.routes = routes
 	p.mu.Unlock()
 	return nil
 }
+
+func (p *Proxy) capabilitySelected(id string) bool {
+	return len(p.cfg.EnabledCapabilities) == 0 || slices.Contains(p.cfg.EnabledCapabilities, id)
+}
+
 func (p *Proxy) validateCatalog(c *catalog) error {
 	if c.AuthorizationMode == "user" {
-		if c.PepPolicyRevision <= 0 || (p.cfg.CredentialMode != "goauthy" && p.cfg.CredentialMode != "trusted") {
+		if c.PepPolicyRevision <= 0 || (p.cfg.CredentialMode != "goauthy" && p.cfg.CredentialMode != "trusted" && p.cfg.CredentialMode != "verified") {
 			return errors.New("unsupported user policy")
 		}
-	} else if c.AuthorizationMode != "" || c.PepPolicyRevision != 0 || p.cfg.CredentialMode == "goauthy" && p.cfg.GoauthyApplicationID == "" {
-		return errors.New("invalid application policy")
+	} else {
+		resolvedApplication := false
+		for _, cap := range c.Capabilities {
+			resolvedApplication = resolvedApplication || c.AuthorizationMode == "application" && cap.OrganizationContext == "resolved"
+		}
+		if (!resolvedApplication && (c.AuthorizationMode != "" || c.PepPolicyRevision != 0)) || resolvedApplication && c.PepPolicyRevision <= 0 || p.cfg.CredentialMode == "goauthy" && p.cfg.GoauthyApplicationID == "" {
+			return errors.New("invalid application policy")
+		}
 	}
 	if c.SchemaVersion != 1 || c.ProviderID != p.cfg.ProviderID || c.PepClientID != p.cfg.PepClientID || c.CatalogDigest != p.cfg.ExpectedCatalogDigest || !contracts.IsDigest(c.CatalogDigest) {
 		return errors.New("catalog binding mismatch")
@@ -261,15 +311,72 @@ func (p *Proxy) validateCatalog(c *catalog) error {
 	if err != nil || !exp.After(time.Now().UTC()) {
 		return errors.New("catalog expired")
 	}
+	if len(p.cfg.EnabledCapabilities) > len(c.Capabilities) {
+		return errors.New("enabled capability count exceeds catalog")
+	}
+	for _, id := range p.cfg.EnabledCapabilities {
+		found := false
+		for _, cap := range c.Capabilities {
+			if cap.CapabilityID != id {
+				continue
+			}
+			if found || !cap.Enabled {
+				return errors.New("invalid enabled capability binding")
+			}
+			found = true
+		}
+		if !found {
+			return errors.New("unknown enabled capability")
+		}
+	}
+	for _, id := range p.cfg.ForwardedAuthorizationCapabilities {
+		found := false
+		for _, cap := range c.Capabilities {
+			if cap.CapabilityID != id {
+				continue
+			}
+			if found || !cap.Enabled || cap.AccessMode != "authorized" || cap.Method != http.MethodGet || cap.Request.Authorization != "service-token" || cap.ResponseProjection == nil {
+				return errors.New("invalid forwarded authorization capability binding")
+			}
+			found = true
+		}
+		if !found {
+			return errors.New("unknown forwarded authorization capability")
+		}
+	}
 	seen := map[string]bool{}
 	for _, cap := range c.Capabilities {
-		if cap.Enabled {
+		selected := p.capabilitySelected(cap.CapabilityID)
+		if cap.OrganizationContext == "resolved" && c.PepPolicyRevision <= 0 {
+			return errors.New("resolved contexts require versioned PEP policy")
+		}
+		if selected && cap.RecordScope != nil && cap.RecordScope.Transport == "header-json" && !p.cfg.AuthorizationContext {
+			return errors.New("header scope requires backend authorization context")
+		}
+		if selected && p.cfg.AuthorizationContext && cap.RecordScope != nil && cap.RecordScope.Transport != "header-json" {
+			return errors.New("backend authorization context requires header-json scope transport")
+		}
+		if cap.Enabled && selected {
+			if cap.Batch != nil {
+				for _, id := range cap.Batch.AllowedCapabilityIDs {
+					if !p.capabilitySelected(id) {
+						return errors.New("batch child capability is not enabled")
+					}
+				}
+			}
+			if cap.ResponseProjection != nil && len(cap.ResponseProjection.FieldVisibility) > 0 && p.cfg.CredentialMode != "verified" {
+				return errors.New("field visibility requires verified original credentials")
+			}
+			identity := p.cfg.AuthorizationMode == "trusted-identity"
+			if identity && (cap.AccessMode != "authorized" || cap.Request.Authorization != "trusted-identity") || !identity && cap.Request.Authorization == "trusted-identity" {
+				return errors.New("catalog upstream identity mode mismatch")
+			}
 			service := p.cfg.AuthorizationMode == "service-token"
 			if service && (cap.AccessMode != "authorized" || cap.Request.Authorization != "service-token") || !service && cap.Request.Authorization == "service-token" {
 				return errors.New("catalog upstream authorization mode mismatch")
 			}
 		}
-		if err := validateCapability(cap); err != nil || cap.Response.MaxBytes > uint64(p.cfg.MaxResponseBytes) {
+		if err := validateCapability(cap); err != nil || selected && cap.Response.MaxBytes > uint64(p.cfg.MaxResponseBytes) {
 			if err == nil {
 				err = errors.New("capability response exceeds configured bound")
 			}
@@ -295,20 +402,29 @@ func (p *Proxy) validateCatalog(c *catalog) error {
 	if err := validateResponseAuthorization(c); err != nil {
 		return err
 	}
+	if err := validateMutationCatalog(c.Capabilities); err != nil {
+		return err
+	}
 	return nil
 }
 func validateCapability(c capability) error {
-	if c.OrganizationContext != "" && (c.AccessMode != "authorized" || (c.OrganizationContext != "required" && c.OrganizationContext != "optional")) {
+	if c.OrganizationContext != "" && (c.AccessMode != "authorized" || (c.OrganizationContext != "required" && c.OrganizationContext != "optional" && c.OrganizationContext != "resolved")) {
 		return errors.New("unsupported organization context policy")
 	}
 	if c.OrganizationContext == "optional" && (c.RecordScope != nil || c.ResponseAuthorization != nil) {
 		return errors.New("scoped and response-reference authorization require organization context")
 	}
-	if c.Request.Authorization != "" && c.Request.Authorization != "forward-user" && c.Request.Authorization != "service-token" {
+	if c.OrganizationContext == "resolved" && (c.Batch != nil || c.ResponseAuthorization != nil || c.RecordScope != nil && c.RecordScope.Transport != "header-json" && c.RecordScope.Transport != nativeMembershipTransport && c.RecordScope.Transport != pepMutationTransport) {
+		return errors.New("resolved organization context requires single requests and bounded header scope")
+	}
+	if c.Request.Authorization != "" && c.Request.Authorization != "forward-user" && c.Request.Authorization != "service-token" && c.Request.Authorization != "trusted-identity" {
 		return errors.New("unsupported upstream authorization mode")
 	}
-	if c.AccessMode == "public_authn" && c.Request.Authorization == "service-token" {
+	if c.AccessMode == "public_authn" && (c.Request.Authorization == "service-token" || c.Request.Authorization == "trusted-identity") {
 		return errors.New("public authentication cannot carry a service credential")
+	}
+	if err := validateQueryHints(c); err != nil {
+		return err
 	}
 	if c.CapabilityID == "" || c.Version == 0 || c.Method == "" || !strings.HasPrefix(c.PathTemplate, "/") || !contracts.IsDigest(c.ContractDigest) {
 		return errors.New("invalid capability")
@@ -327,6 +443,20 @@ func validateCapability(c capability) error {
 	}
 	if err := validateRecordScope(c); err != nil {
 		return err
+	}
+	if err := validateResponseProjection(c); err != nil {
+		return err
+	}
+	if err := validateDataConditions(c, c.DataConditions); err != nil {
+		return err
+	}
+	if err := validateReadDataRoles(c); err != nil {
+		return err
+	}
+	if c.Request.FieldConstraints != nil || c.Request.ScopeBinding != nil {
+		if err := validateMutationPolicy(c, c.Request.FieldConstraints, c.Request.ScopeBinding); err != nil {
+			return err
+		}
 	}
 	if err := validateTransportPolicy(c); err != nil {
 		return err
@@ -348,25 +478,34 @@ func validateCapability(c capability) error {
 // order matches CanonicalGeneration/HttpCapability and is deliberately kept
 // explicit so a catalog altered in transit cannot be accepted on its pin alone.
 func catalogDigest(c *catalog) string {
+	var caps []capability
+	if c.Capabilities != nil {
+		caps = make([]capability, len(c.Capabilities))
+	}
+	for i, cap := range c.Capabilities {
+		var err error
+		caps[i], err = canonicalCapabilityMetadata(cap)
+		if err != nil {
+			return ""
+		}
+	}
 	v := struct {
 		SchemaVersion     uint64             `json:"schemaVersion"`
 		ProviderID        string             `json:"providerId"`
 		Generation        uint64             `json:"generation"`
 		Capabilities      []capability       `json:"capabilities"`
 		ResponseResources []responseResource `json:"responseResources,omitempty"`
-	}{c.SchemaVersion, c.ProviderID, c.Generation, c.Capabilities, c.ResponseResources}
-	b, err := json.Marshal(v)
+	}{c.SchemaVersion, c.ProviderID, c.Generation, caps, c.ResponseResources}
+	b, err := typedCatalogJSON(v)
 	if err != nil {
 		return ""
 	}
 	return shaBytes(b)
 }
 func capabilityDigest(c capability) string {
-	// Grant serializes HttpCapability into serde_json::Value, removes
-	// contractDigest, then serializes that Value. serde_json's default Value
-	// map is lexicographically ordered. encoding/json has the same map-key
-	// ordering, including nested maps, while preserving the null fields that
-	// the typed capability serialization emitted.
+	// Match Grant's contract JSON: decode typed metadata with exact numbers,
+	// remove contractDigest, then serialize sorted objects without HTML escapes.
+	// Typed catalog encoding remains a separate, field-ordered product.
 	b, err := json.Marshal(c)
 	if err != nil {
 		return ""
@@ -389,7 +528,7 @@ func capabilityDigest(c capability) string {
 		}
 		v[key] = decoded
 	}
-	b, err = json.Marshal(v)
+	b, err = contractJSON(v)
 	if err != nil {
 		return ""
 	}
@@ -424,13 +563,17 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.RLock()
 	c := p.active
+	routes := c.Capabilities
+	if len(p.cfg.EnabledCapabilities) > 0 {
+		routes = p.routes
+	}
 	p.mu.RUnlock()
-	cap, captures := findCapability(c.Capabilities, r.Method, r.URL.EscapedPath())
+	cap, captures := findCapability(routes, r.Method, r.URL.EscapedPath())
 	if cap == nil {
 		errorJSON(w, 404, "not_found")
 		return
 	}
-	if connectionNominatedAny(r.Header) || hasAlternateCredential(r) {
+	if connectionNominatedAny(r.Header) || hasAlternateCredential(r) || len(r.Header.Values("X-Authz-Scope")) != 0 || p.cfg.UpstreamTokenHeader != "" && len(r.Header.Values(p.cfg.UpstreamTokenHeader)) != 0 || p.cfg.ForwardedAuthorizationHeader != "" && len(r.Header.Values(p.cfg.ForwardedAuthorizationHeader)) != 0 {
 		errorJSON(w, 422, "invalid_request")
 		return
 	}
@@ -446,12 +589,43 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 422, "invalid_request")
 		return
 	}
+	if err := validateHintRequest(r.URL.RawQuery, cap.Query); err != nil {
+		errorJSON(w, 422, "invalid_request")
+		return
+	}
+	conditions, err := resolveDataConditions(cap.DataConditions, r.URL.RawQuery, time.Now().UTC())
+	if err != nil {
+		errorJSON(w, 422, "invalid_request")
+		return
+	}
+	if err := validateReadDataRequest(r.URL.RawQuery, *cap, conditions); err != nil {
+		errorJSON(w, 422, "invalid_request")
+		return
+	}
+	if conditions != nil {
+		r = r.WithContext(context.WithValue(r.Context(), readConditionsKey{}, conditions))
+	}
 	expansions, err := requestedExpansion(r.URL.RawQuery, c, *cap)
 	if err != nil {
 		errorJSON(w, 422, "invalid_request")
 		return
 	}
-	if err := validateScopeRequest(r.URL.RawQuery, cap.RecordScope); err != nil {
+	scopePolicy := cap.RecordScope
+	if scopePolicy != nil && cap.ResponseProjection != nil {
+		copy := *scopePolicy
+		copy.ProjectionParameter = "" // The independent output policy admits the selected fields.
+		scopePolicy = &copy
+	}
+	if scopePolicy != nil && cap.DataConditions != nil {
+		copy := *scopePolicy
+		copy.SortParameter = dataSortParameter(*cap)
+		scopePolicy = &copy
+	}
+	if err := validateScopeRequest(r.URL.RawQuery, scopePolicy); err != nil {
+		errorJSON(w, 422, "invalid_request")
+		return
+	}
+	if _, err := requestedProjection(r.URL.RawQuery, *cap); err != nil {
 		errorJSON(w, 422, "invalid_request")
 		return
 	}
@@ -462,6 +636,12 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer body.close()
+	if cap.Request.FieldConstraints != nil {
+		if err := validateMutationFields(body.data(), cap.Request.FieldConstraints, cap.Request.MaxBytes); err != nil {
+			errorJSON(w, 422, "invalid_request")
+			return
+		}
+	}
 	headers, err := forwardHeaders(r.Header, cap.Request.ForwardHeaders)
 	if err != nil {
 		errorJSON(w, 422, "invalid_request")
@@ -484,6 +664,15 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		proof = &responseProof{requestBinding: randomBinding()}
 	}
 	if cap.AccessMode == "authorized" {
+		if cap.ResponseProjection != nil || cap.Request.ScopeBinding != nil {
+			r = r.WithContext(context.WithValue(r.Context(), projectionReceiptKey{}, &projectionReceipt{resourceID: resourceValue}))
+		}
+		if p.cfg.CredentialMode == "verified" {
+			r = r.WithContext(context.WithValue(r.Context(), verifiedExpiryKey{}, new(time.Time)))
+		}
+		if p.cfg.AuthorizationContext {
+			r = r.WithContext(context.WithValue(r.Context(), backendAuthorizationKey{}, &backendAuthorization{}))
+		}
 		if err := p.authorize(r.Context(), r, c, *cap, query, headers, body, resourceValue, evidence, &upstreamQuery, children, &authorizedUntil, &authorizedSubject, proof); err != nil {
 			p.writeDecisionError(w, err)
 			return
@@ -501,6 +690,35 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if authorizedSubject != "" {
 		r = r.WithContext(context.WithValue(r.Context(), trustedSubjectKey{}, authorizedSubject))
+	}
+	if cap.Request.ScopeBinding != nil {
+		mutationCtx, cancel := context.WithDeadline(r.Context(), authorizedUntil)
+		defer cancel()
+		r = r.WithContext(mutationCtx)
+		receipt, _ := r.Context().Value(projectionReceiptKey{}).(*projectionReceipt)
+		if receipt == nil {
+			errorJSON(w, 502, "dependency_unavailable")
+			return
+		}
+		mutation, err := prepareScopeMutation(r.Context(), *cap, cap.Request.FieldConstraints, cap.Request.ScopeBinding, body.data(), captures, receipt.scope, authorizedUntil, p.mutationLookupFor(*cap), time.Now)
+		if err != nil {
+			var missing *mutationLookupError
+			if cap.Request.ScopeBinding.DenialResponse != nil && (errors.Is(err, errMutationParentDenied) || errors.As(err, &missing)) {
+				writeDeclaredDenial(w, cap.Request.ScopeBinding.DenialResponse)
+				return
+			}
+			if writeMutationLookupError(w, err) {
+				return
+			}
+			var dependency decisionError
+			if errors.As(err, &dependency) {
+				p.writeDecisionError(w, dependency)
+			} else {
+				errorJSON(w, 403, "forbidden")
+			}
+			return
+		}
+		receipt.mutation = mutation
 	}
 	// Policy evaluates decoded canonical values, but the service receives the
 	// exact original query spelling and order from this same checked request.
@@ -532,6 +750,18 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		})
+	}
+	upstreamQuery, err = omitUpstreamQuery(upstreamQuery, cap.Query)
+	if err != nil {
+		errorJSON(w, 422, "invalid_request")
+		return
+	}
+	if cap.ResponseProjection != nil {
+		upstreamQuery, err = projectionQuery(upstreamQuery, *cap, conditions)
+		if err != nil {
+			errorJSON(w, 422, "invalid_request")
+			return
+		}
 	}
 	p.forward(w, r, *cap, upstreamQuery, headers, body, responseChecks...)
 }
@@ -725,7 +955,7 @@ func hasAlternateCredential(r *http.Request) bool {
 }
 func forbiddenHeader(n string) bool {
 	switch strings.ToLower(n) {
-	case "authorization", "proxy-authorization", "host", "connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "forwarded", "content-length", "cookie", "set-cookie":
+	case "authorization", "proxy-authorization", "host", "connection", "keep-alive", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "forwarded", "content-length", "cookie", "set-cookie", "x-authz-scope":
 		return true
 	}
 	return false
@@ -841,17 +1071,19 @@ func validScalar(format, v string) bool {
 func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap capability, query string, headers http.Header, body *preparedBody, resourceID string, evidence map[string]string, upstreamQuery *string, children []batchChild, authorizedUntil *time.Time, authorizedSubject *string, proof *responseProof) error {
 	var auth, org, subject, audience string
 	var err error
-	if p.cfg.CredentialMode == "trusted" {
-		org, subject, audience, err = trustedIdentity(r, p.cfg, cap.OrganizationContext == "optional")
+	if p.cfg.CredentialMode == "verified" {
+		auth, org, subject, audience, err = p.verifiedIdentity(ctx, r, cap.OrganizationContext == "optional" || cap.OrganizationContext == "resolved")
+	} else if p.cfg.CredentialMode == "trusted" {
+		org, subject, audience, err = trustedIdentity(r, p.cfg, cap.OrganizationContext == "optional" || cap.OrganizationContext == "resolved")
 	} else if c.AuthorizationMode == "user" {
-		auth, org, subject, audience, err = userBearerIdentity(r, p.cfg, cap.OrganizationContext == "optional")
+		auth, org, subject, audience, err = userBearerIdentity(r, p.cfg, cap.OrganizationContext == "optional" || cap.OrganizationContext == "resolved")
 	} else {
-		auth, org, subject, audience, err = bearerIdentityWithOrganization(r, p.cfg, cap.OrganizationContext == "optional")
+		auth, org, subject, audience, err = bearerIdentityWithOrganization(r, p.cfg, cap.OrganizationContext == "optional" || cap.OrganizationContext == "resolved")
 	}
 	if err != nil {
 		return decisionError{http.StatusUnauthorized, "unauthorized"}
 	}
-	if authorizedSubject != nil && p.cfg.CredentialMode == "trusted" {
+	if authorizedSubject != nil && (p.cfg.CredentialMode == "trusted" || p.cfg.CredentialMode == "verified") {
 		*authorizedSubject = subject
 	}
 	requestBinding := randomBinding()
@@ -863,7 +1095,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	bodyDigest := body.digest()
 	credentialDigest := credentialDigest(auth)
 	wire := map[string]any{"providerId": p.cfg.ProviderID, "pepClientId": p.cfg.PepClientID, "catalogGeneration": c.Generation, "catalogDigest": c.CatalogDigest, "capabilityId": cap.CapabilityID, "capabilityVersion": cap.Version, "contractDigest": cap.ContractDigest, "method": cap.Method, "canonicalPath": r.URL.EscapedPath(), "canonicalQuery": query, "canonicalQueryDigest": queryDigest, "forwardedHeaderDigest": headerDigest, "bodyDigest": bodyDigest, "bodyLength": body.length(), "providerCredentialDigest": credentialDigest, "providerCredential": map[string]string{"subject": subject, "audience": audience}, "resourceEvidence": evidence, "resourceType": cap.Resource.Type, "resourceId": resourceID, "requestBinding": requestBinding}
-	if c.AuthorizationMode == "user" {
+	if c.PepPolicyRevision > 0 {
 		wire["wireVersion"] = 2
 		wire["pepPolicyRevision"] = c.PepPolicyRevision
 	}
@@ -892,10 +1124,14 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	if p.learner != nil {
 		var statusCode int
 		var trustedKey, trustedSub, trustedClient string
-		if p.cfg.CredentialMode == "trusted" {
+		if p.cfg.CredentialMode == "trusted" || p.cfg.CredentialMode == "verified" {
 			trustedKey, trustedSub, trustedClient = p.cfg.TrustedGatewayKey, subject, p.cfg.TrustedClientIDName()
 		}
-		out, statusCode, err = p.learner.decide(ctx, b, auth, org, p.cfg.AppAuthKey, trustedKey, trustedSub, trustedClient)
+		grantAuth := auth
+		if p.cfg.CredentialMode == "verified" {
+			grantAuth = ""
+		}
+		out, statusCode, err = p.learner.decide(ctx, b, grantAuth, org, p.cfg.AppAuthKey, trustedKey, trustedSub, trustedClient)
 		if statusCode == 401 {
 			return decisionError{401, "unauthorized"}
 		}
@@ -910,7 +1146,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		if err != nil {
 			return err
 		}
-		if p.cfg.CredentialMode == "trusted" {
+		if p.cfg.CredentialMode == "trusted" || p.cfg.CredentialMode == "verified" {
 			req.Header.Set("X-Grant-Gateway-Key", p.cfg.TrustedGatewayKey)
 			req.Header.Set("X-Grant-Subject", subject)
 			req.Header.Set("X-Grant-Client-ID", p.cfg.TrustedClientIDName())
@@ -936,8 +1172,8 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return decisionError{502, "dependency_unavailable"}
 		}
-		out, err = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if err != nil {
+		out, err = io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+		if err != nil || len(out) > 64<<10 {
 			return decisionError{502, "dependency_unavailable"}
 		}
 	}
@@ -987,7 +1223,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 			return decisionError{502, "dependency_unavailable"}
 		}
 	}
-	if c.AuthorizationMode == "user" {
+	if c.PepPolicyRevision > 0 {
 		var version, revision int64
 		if json.Unmarshal(d.WireVersion, &version) != nil || version != 2 || json.Unmarshal(d.PepPolicyRevision, &revision) != nil || revision != c.PepPolicyRevision {
 			return decisionError{502, "dependency_unavailable"}
@@ -1013,6 +1249,23 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	if !d.Allowed {
 		return decisionError{403, "forbidden"}
 	}
+	if credentialExpiry, ok := r.Context().Value(verifiedExpiryKey{}).(*time.Time); ok {
+		if !credentialExpiry.After(time.Now()) {
+			return decisionError{401, "unauthorized"}
+		}
+		if credentialExpiry.Before(expiry) {
+			expiry = *credentialExpiry
+		}
+	}
+	if cap.Request.ScopeBinding != nil {
+		catalogExpiry, err := time.Parse(time.RFC3339, c.ExpiresAt)
+		if err != nil || !catalogExpiry.After(time.Now()) {
+			return decisionError{502, "dependency_unavailable"}
+		}
+		if catalogExpiry.Before(expiry) {
+			expiry = catalogExpiry
+		}
+	}
 	if proof != nil {
 		if proof.principalDigest != "" && proof.principalDigest != d.PrincipalDigest {
 			return decisionError{502, "dependency_unavailable"}
@@ -1026,12 +1279,31 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		*authorizedUntil = expiry
 		return nil
 	}
-	transformed, err := applyRecordScope(r.URL.RawQuery, cap.RecordScope, d.RecordScope)
+	conditions, _ := r.Context().Value(readConditionsKey{}).(*resolvedDataConditions)
+	transformed, err := applyReadQuery(r.URL.RawQuery, cap, d.RecordScope, conditions)
 	if err != nil {
 		return decisionError{502, "dependency_unavailable"}
 	}
 	*upstreamQuery = transformed
 	*authorizedUntil = expiry
+	if proof, ok := r.Context().Value(projectionReceiptKey{}).(*projectionReceipt); ok {
+		proof.scope = d.RecordScope
+		if p.cfg.CredentialMode == "verified" {
+			proof.verifiedSubject = subject
+			proof.originalAuth = auth
+		}
+	}
+	if p.cfg.AuthorizationContext {
+		a, ok := r.Context().Value(backendAuthorizationKey{}).(*backendAuthorization)
+		if ok {
+			*a = backendAuthorization{SchemaVersion: 1, Subject: subject, ActionID: *cap.ActionID, ResourceType: cap.Resource.Type, ResourceID: resourceID, Method: cap.Method, Path: r.URL.EscapedPath(), RawQueryDigest: shaText(r.URL.RawQuery), BodyDigest: bodyDigest, RequestBinding: requestBinding, ExpiresAt: d.ExpiresAt}
+			a.ExpiresAt = expiry.UTC().Format(time.RFC3339Nano)
+			if d.RecordScope != nil {
+				a.IDs = &d.RecordScope.IDs
+				a.ScopeDigest = d.RecordScope.Digest
+			}
+		}
+	}
 	return nil
 }
 
@@ -1044,12 +1316,40 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	u.RawPath = r.URL.RawPath
 	u.RawQuery = query
 	u.ForceQuery = r.URL.ForceQuery
+	if cap.RecordScope != nil && cap.RecordScope.Transport == nativeMembershipTransport && uint64(len(u.String())) > cap.RecordScope.MaxEncodedURLBytes {
+		errorJSON(w, 502, "dependency_unavailable")
+		return
+	}
 	req, err := http.NewRequestWithContext(r.Context(), cap.Method, u.String(), body.reader())
 	if err != nil {
 		errorJSON(w, 502, "dependency_unavailable")
 		return
 	}
 	req.Header = headers.Clone()
+	req.Header.Del("X-Authz-Scope")
+	req.Header.Del(p.cfg.ForwardedAuthorizationHeader)
+	forwardOriginal := p.cfg.ForwardedAuthorizationHeader != "" && cap.AccessMode == "authorized" && cap.Method == http.MethodGet && cap.ResponseProjection != nil && slices.Contains(p.cfg.ForwardedAuthorizationCapabilities, cap.CapabilityID)
+	if forwardOriginal {
+		proof, _ := r.Context().Value(projectionReceiptKey{}).(*projectionReceipt)
+		if proof == nil || proof.verifiedSubject == "" || proof.originalAuth == "" || proof.originalAuth != r.Header.Get("Authorization") {
+			errorJSON(w, 502, "dependency_unavailable")
+			return
+		}
+		req.Header.Set(p.cfg.ForwardedAuthorizationHeader, proof.originalAuth)
+	}
+	if p.cfg.AuthorizationContext && cap.AccessMode == "authorized" {
+		a, ok := r.Context().Value(backendAuthorizationKey{}).(*backendAuthorization)
+		if !ok || a.SchemaVersion != 1 {
+			errorJSON(w, 502, "dependency_unavailable")
+			return
+		}
+		b, e := json.Marshal(a)
+		if e != nil || len(b) > 60<<10 {
+			errorJSON(w, 502, "dependency_unavailable")
+			return
+		}
+		req.Header.Set("X-Authz-Scope", string(b))
+	}
 	req.ContentLength = body.length()
 	if p.cfg.CredentialMode == "trusted" {
 		req.Header.Del("X-Grant-Gateway-Key")
@@ -1057,7 +1357,17 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		req.Header.Del(p.cfg.TrustedSubjectHeaderName())
 	}
 	if cap.AccessMode == "authorized" {
-		if p.cfg.AuthorizationMode == "service-token" {
+		if p.cfg.AuthorizationMode == "trusted-identity" {
+			subject, _ := r.Context().Value(trustedSubjectKey{}).(string)
+			if subject == "" {
+				errorJSON(w, 502, "dependency_unavailable")
+				return
+			}
+			req.Header.Del("Authorization")
+			req.Header.Set("X-Grant-Gateway-Key", p.cfg.TrustedGatewayKey)
+			req.Header.Set("X-Grant-Subject", subject)
+			req.Header.Set("X-Grant-Client-ID", p.cfg.TrustedClientIDName())
+		} else if p.cfg.AuthorizationMode == "service-token" {
 			req.Header.Set("Authorization", p.cfg.UpstreamToken)
 		} else if p.cfg.CredentialMode == "trusted" {
 			if sub, ok := r.Context().Value(trustedSubjectKey{}).(string); ok && sub != "" {
@@ -1069,13 +1379,29 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		} else {
 			req.Header.Set("Authorization", r.Header.Get("Authorization"))
 		}
+		if p.cfg.UpstreamTokenHeader != "" {
+			req.Header.Set(p.cfg.UpstreamTokenHeader, p.cfg.UpstreamToken)
+		}
 	}
 	req.Header.Set("X-Correlation-ID", randomBinding())
 	if expiry, ok := r.Context().Value(authorizationExpiryKey{}).(time.Time); ok && !expiry.After(time.Now()) {
 		errorJSON(w, 502, "dependency_unavailable")
 		return
 	}
-	resp, err := p.http.Do(req)
+	if cap.Request.ScopeBinding != nil {
+		expiry, _ := r.Context().Value(authorizationExpiryKey{}).(time.Time)
+		if r.Context().Err() != nil || checkMutationLease(expiry, time.Now) != nil {
+			errorJSON(w, 502, "dependency_unavailable")
+			return
+		}
+	}
+	client := p.http
+	if p.cfg.UpstreamTokenHeader != "" || forwardOriginal {
+		fixed := *client
+		fixed.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &fixed
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		if cap.Method != http.MethodGet && cap.Method != http.MethodHead && cap.Method != http.MethodOptions {
 			// net/http cannot reliably tell a caller whether a buffered write made
@@ -1092,16 +1418,24 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		return
 	}
 	defer resp.Body.Close()
+	responseFailure := "dependency_unavailable"
+	if cap.Request.FieldConstraints != nil && unsafeMutationMethod(cap.Method) {
+		responseFailure = "unknown_outcome"
+	}
 	allowedStatus := resp.StatusCode >= 200 && resp.StatusCode < 300
 	for _, status := range cap.Response.ErrorStatuses {
 		allowedStatus = allowedStatus || resp.StatusCode == status
 	}
 	if !allowedStatus {
-		errorJSON(w, http.StatusBadGateway, "upstream_rejected")
+		code := "upstream_rejected"
+		if responseFailure == "unknown_outcome" {
+			code = responseFailure
+		}
+		errorJSON(w, http.StatusBadGateway, code)
 		return
 	}
 	if connectionNominatedAny(resp.Header) {
-		errorJSON(w, http.StatusBadGateway, "dependency_unavailable")
+		errorJSON(w, http.StatusBadGateway, responseFailure)
 		return
 	}
 	limit := int64(cap.Response.MaxBytes)
@@ -1109,18 +1443,18 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		limit = p.cfg.MaxResponseBytes
 	}
 	if limit <= 0 {
-		errorJSON(w, 502, "dependency_unavailable")
+		errorJSON(w, 502, responseFailure)
 		return
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil || int64(len(b)) > limit {
-		errorJSON(w, 502, "dependency_unavailable")
+		errorJSON(w, 502, responseFailure)
 		return
 	}
 	if value := resp.Header.Get("Content-Length"); value != "" {
 		n, parseErr := strconv.ParseUint(value, 10, 63)
 		if parseErr != nil || strings.Trim(value, "0123456789") != "" || (cap.Method != http.MethodHead && resp.StatusCode != http.StatusNotModified && n != uint64(len(b))) {
-			errorJSON(w, 502, "dependency_unavailable")
+			errorJSON(w, 502, responseFailure)
 			return
 		}
 	}
@@ -1130,13 +1464,40 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			return
 		}
 	}
+	if cap.ResponseProjection != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		media, _, mediaErr := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		validStatus := resp.StatusCode == http.StatusOK || cap.Method == "POST" && cap.Request.FieldConstraints != nil && resp.StatusCode == http.StatusCreated
+		if !validStatus || mediaErr != nil || media != "application/json" || resp.Header.Get("Content-Encoding") != "" {
+			errorJSON(w, 502, responseFailure)
+			return
+		}
+		proof, _ := r.Context().Value(projectionReceiptKey{}).(*projectionReceipt)
+		conditions, _ := r.Context().Value(readConditionsKey{}).(*resolvedDataConditions)
+		if err := checkDataConditions(b, cap.ResponseProjection, conditions); err != nil {
+			if errors.Is(err, errDataConditionDenied) && cap.ResponseProjection.RecordPointer != nil && cap.DataConditions != nil && cap.DataConditions.DenialResponse != nil {
+				denial := cap.DataConditions.DenialResponse
+				writeDeclaredDenial(w, denial)
+				return
+			}
+			errorJSON(w, 502, "dependency_unavailable")
+			return
+		}
+		b, err = projectResponse(b, cap, r.URL.RawQuery, proof)
+		if err != nil || int64(len(b)) > limit {
+			errorJSON(w, 502, responseFailure)
+			return
+		}
+		for _, header := range []string{"Content-Length", "Etag", "Digest", "Content-Md5", "Content-Range", "Accept-Ranges", "Content-Encoding"} {
+			resp.Header.Del(header)
+		}
+	}
 	allowed := map[string]bool{}
 	for _, n := range cap.Response.ForwardHeaders {
 		allowed[http.CanonicalHeaderKey(n)] = true
 	}
 	for n, vs := range resp.Header {
 		cn := http.CanonicalHeaderKey(n)
-		if allowed[cn] && (cn == "Content-Length" || !forbiddenHeader(cn)) && !strings.HasPrefix(strings.ToLower(cn), "x-forwarded-") {
+		if allowed[cn] && (cn == "Content-Length" || !forbiddenHeader(cn)) && !strings.HasPrefix(strings.ToLower(cn), "x-forwarded-") && !strings.EqualFold(cn, p.cfg.ForwardedAuthorizationHeader) {
 			for _, v := range vs {
 				w.Header().Add(cn, v)
 			}
@@ -1377,6 +1738,21 @@ func hasCredentialForConfig(r *http.Request, cfg config.ProxyConfig) bool {
 	return false
 }
 
+func requestOrganization(r *http.Request, allowMissing bool) (string, error) {
+	values := r.Header.Values("X-Organization-ID")
+	if len(values) == 0 && allowMissing {
+		return "", nil
+	}
+	if len(values) != 1 {
+		return "", errors.New("organization context required exactly once")
+	}
+	org := values[0]
+	if org == "" || strings.TrimSpace(org) != org || len(org) > 512 || !utf8.ValidString(org) || strings.IndexFunc(org, func(r rune) bool { return unicode.IsControl(r) }) >= 0 {
+		return "", errors.New("invalid organization context")
+	}
+	return org, nil
+}
+
 func trustedIdentity(r *http.Request, cfg config.ProxyConfig, allowOrgless bool) (string, string, string, error) {
 	if cfg.TrustedGatewayKey == "" {
 		return "", "", "", errors.New("trusted gateway key missing")
@@ -1390,9 +1766,9 @@ func trustedIdentity(r *http.Request, cfg config.ProxyConfig, allowOrgless bool)
 	if len(gatewayKeys) != 1 || subtle.ConstantTimeCompare([]byte(gatewayKeys[0]), []byte(cfg.TrustedGatewayKey)) != 1 {
 		return "", "", "", errors.New("trusted gateway key mismatch")
 	}
-	org := r.Header.Get("X-Organization-ID")
-	if (org == "" && (!allowOrgless || len(r.Header.Values("X-Organization-ID")) != 0)) || (org != "" && len(r.Header.Values("X-Organization-ID")) != 1) {
-		return "", "", "", errors.New("org")
+	org, err := requestOrganization(r, allowOrgless)
+	if err != nil {
+		return "", "", "", err
 	}
 	subjects := r.Header.Values(subjectHeader)
 	if len(subjects) != 1 {
@@ -1476,9 +1852,9 @@ func bearerIdentityWithOrganization(r *http.Request, cfg config.ProxyConfig, all
 	if !strings.HasPrefix(auth, "Bearer ") || strings.Count(auth, " ") != 1 {
 		return "", "", "", "", errors.New("auth")
 	}
-	org := r.Header.Get("X-Organization-ID")
-	if (org == "" && (!allowOrgless || len(r.Header.Values("X-Organization-ID")) != 0)) || (org != "" && len(r.Header.Values("X-Organization-ID")) != 1) {
-		return "", "", "", "", errors.New("org")
+	org, err := requestOrganization(r, allowOrgless)
+	if err != nil {
+		return "", "", "", "", err
 	}
 	parts := strings.Split(strings.TrimPrefix(auth, "Bearer "), ".")
 	if len(parts) != 3 {

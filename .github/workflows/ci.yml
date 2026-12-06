@@ -28,6 +28,9 @@ jobs:
           test "$stage_a_rc" -eq 1
           ./deploy/stage-a-dev/test-stage-a.sh --fixture
           go test ./deploy/stage-a-dev
+          for json_mode in nojsonv2 jsonv2; do
+            GOEXPERIMENT="$json_mode" go test ./internal/capability -run 'Test(GrantIndependent|Canonical|NewMetadata|NewRawMetadata|RawMetadata|PEPReadTyped|ManagementCatalogCanonical|OrganizationContextIndependent|UserCatalogPolicyClosedAndLegacyDigestUnchanged)' -count=1
+          done
           go test ./...
           go test -race ./...
           go vet ./...

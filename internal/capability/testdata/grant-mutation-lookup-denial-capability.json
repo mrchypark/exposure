@@ -1,0 +1,90 @@
+{
+  "capabilityId": "records.update",
+  "version": 1,
+  "enabled": true,
+  "accessMode": "authorized",
+  "method": "PATCH",
+  "pathTemplate": "/records/{id}",
+  "actionId": "records.update",
+  "resource": {
+    "type": "record",
+    "id": {
+      "kind": "constant",
+      "value": "records"
+    }
+  },
+  "query": {
+    "mode": "none"
+  },
+  "request": {
+    "body": "json",
+    "maxBytes": 65536,
+    "forwardHeaders": [
+      "content-type"
+    ],
+    "authorization": "service-token",
+    "contentTypes": [
+      "application/json"
+    ],
+    "fieldConstraints": {
+      "allowedFields": [
+        "name"
+      ],
+      "domain": "records"
+    },
+    "scopeBinding": {
+      "source": "lookup",
+      "domain": "records",
+      "identityField": "id",
+      "parentField": "parent",
+      "pathVariable": "id",
+      "lookupPathTemplate": "/records/{id}",
+      "lookupQuery": "fields=id%2Cparent",
+      "maxLookupBytes": 16384,
+      "invariants": {
+        "parentImmutableInDomain": true,
+        "serverAssignedIdentityInDomain": true,
+        "pepOnlyUntrustedWriters": true
+      },
+      "denialResponse": {
+        "status": 404,
+        "body": {
+          "code": 404,
+          "message": "not found"
+        }
+      }
+    }
+  },
+  "response": {
+    "maxBytes": 65536,
+    "forwardHeaders": [],
+    "redirects": "deny",
+    "errorStatuses": [
+      400,
+      404
+    ]
+  },
+  "contractDigest": "sha256:2ec8c8bd6e6986db93b368cdd53d819fc15205b65bf7222d9084e8e292850fc8",
+  "recordScope": {
+    "mutation": true,
+    "transport": "pep-mutation",
+    "filterParameter": "",
+    "rowKey": "parent",
+    "grammar": "json",
+    "maxIds": 1080,
+    "maxFilterBytes": 0,
+    "allowedFields": [
+      "parent"
+    ],
+    "tokenLength": 12,
+    "tokenFormat": "lowerAsciiAlnum"
+  },
+  "organizationContext": "resolved",
+  "responseProjection": {
+    "recordPointer": "",
+    "fields": [
+      "id",
+      "name"
+    ]
+  }
+}
