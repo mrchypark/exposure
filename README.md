@@ -302,3 +302,12 @@ attempt known not to have reached the server application.
 See [verified profiles and the scoped backend protocol](docs/verified-credentials.md)
 for authentication outside Grant, online revocation, trusted identity forwarding,
 service-token replacement and receipt-bound JSON scope transport.
+
+### Native membership READ mode and response projection
+
+See [native query membership and READ projection](docs/native-query-read.md) for
+Exposure-owned filtering/projection over an ordinary private backend API. This
+explicit READ transport is distinct from header-json. General projection also
+supports explicitly constrained POST/PATCH roots, including POST 201; separate
+[PEP mutation contracts](docs/pep-mutation.md) own field admission/preflight.
+Existing optional adapters and admitted native errors are preserved.

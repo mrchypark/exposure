@@ -25,6 +25,12 @@ type recordScopePolicy struct {
 	SortParameter       string            `json:"sortParameter,omitempty"`
 	Pagination          *paginationPolicy `json:"pagination,omitempty"`
 	ProjectionParameter string            `json:"projectionParameter,omitempty"`
+	ScopeParameter      string            `json:"scopeParameter,omitempty"`
+	ScopeReference      string            `json:"scopeReference,omitempty"`
+	TokenLength         uint64            `json:"tokenLength,omitempty"`
+	TokenFormat         string            `json:"tokenFormat,omitempty"`
+	MaxExpressions      uint64            `json:"maxExpressions,omitempty"`
+	MaxEncodedURLBytes  uint64            `json:"maxEncodedURLBytes,omitempty"`
 }
 type paginationPolicy struct {
 	PageParameter      string `json:"pageParameter,omitempty"`
@@ -72,12 +78,19 @@ func validateRecordScope(c capability) error {
 	}
 	headerJSON := p.Transport == "header-json" && p.ScopeHeader == "X-Authz-Scope" && p.Grammar == "json" && p.MaxIDs <= 5000
 	legacy := p.Transport == "" && p.ScopeHeader == "" && p.Grammar == "fexpr" && p.MaxIDs <= 199
-	if c.AccessMode != "authorized" || c.Resource == nil || c.Resource.ID.Kind != "constant" || (!headerJSON && !legacy) || p.MaxIDs == 0 || !rootField(p.RowKey) {
+	native := p.Transport == nativeMembershipTransport
+	if err := validateNativeMembership(c); err != nil {
+		return err
+	}
+	if p.Transport == pepMutationTransport {
+		return validateMutationPolicy(c, c.Request.FieldConstraints, c.Request.ScopeBinding)
+	}
+	if c.AccessMode != "authorized" || c.Resource == nil || c.Resource.ID.Kind != "constant" || (!headerJSON && !legacy && !native) || p.MaxIDs == 0 || !rootField(p.RowKey) {
 		return errors.New("invalid record scope policy")
 	}
 	last := ""
 	for _, field := range p.AllowedFields {
-		if !rootField(field) || field <= last {
+		if !(rootField(field) || native && projectionPath(field)) || field <= last {
 			return errors.New("invalid scope field allowlist")
 		}
 		last = field
@@ -96,21 +109,22 @@ func validateRecordScope(c capability) error {
 	if c.Request.Body != "none" || c.Method != "GET" || p.MaxFilterBytes == 0 || p.MaxFilterBytes > 65536 || !rootField(p.FilterParameter) {
 		return errors.New("invalid read scope policy")
 	}
-	foundFilter, foundSort := false, p.SortParameter == ""
+	sortParameter := dataSortParameter(c)
+	foundFilter, foundSort := false, sortParameter == ""
 	for _, q := range c.Query.Parameters {
 		if q.Name == p.FilterParameter {
 			foundFilter = q.Format == "text" && !q.Required && !q.Repeated
 		}
-		if q.Name == p.SortParameter {
+		if q.Name == sortParameter {
 			foundSort = q.Format == "text" && !q.Repeated && !q.Required
 		}
 	}
-	if !foundFilter || !foundSort || p.SortParameter == p.FilterParameter || p.SortParameter != "" && !rootField(p.SortParameter) {
+	if !foundFilter || !foundSort || sortParameter == p.FilterParameter || sortParameter != "" && !rootField(sortParameter) {
 		return errors.New("invalid scope query policy")
 	}
 	roles := map[string]string{p.FilterParameter: "text"}
-	if p.SortParameter != "" {
-		roles[p.SortParameter] = "text"
+	if sortParameter != "" {
+		roles[sortParameter] = "text"
 	}
 	if p.Pagination != nil {
 		for _, role := range []struct{ name, format string }{{p.Pagination.PageParameter, "uint"}, {p.Pagination.PageSizeParameter, "uint"}, {p.Pagination.SkipTotalParameter, "bool"}} {
@@ -129,11 +143,12 @@ func validateRecordScope(c capability) error {
 		}
 		roles[response.QueryParameter] = "text"
 	}
-	if p.ProjectionParameter != "" {
-		if !rootField(p.ProjectionParameter) || roles[p.ProjectionParameter] != "" {
+	projection := projectionParameter(c)
+	if projection != "" {
+		if !rootField(projection) || roles[projection] != "" {
 			return errors.New("ambiguous projection parameter")
 		}
-		roles[p.ProjectionParameter] = "text"
+		roles[projection] = "text"
 	}
 	last = ""
 	for _, name := range p.ContextParameters {
@@ -150,8 +165,24 @@ func validateRecordScope(c capability) error {
 			return errors.New("undeclared scope context parameter")
 		}
 	}
+	if c.DataConditions != nil {
+		mapped := map[string]bool{}
+		for _, rule := range c.DataConditions.Rules {
+			if rule.Source != "query" {
+				continue
+			}
+			if roles[rule.Parameter] != "" && !mapped[rule.Parameter] {
+				return errors.New("criterion parameter collides with scope query role")
+			}
+			roles[rule.Parameter] = "text"
+			mapped[rule.Parameter] = true
+		}
+	}
 	for _, q := range c.Query.Parameters {
-		if q.Name == p.ProjectionParameter && q.Required {
+		if q.OmitFromUpstream {
+			continue
+		}
+		if q.Name == projection && q.Required {
 			return errors.New("projection parameter must be optional")
 		}
 		if roles[q.Name] == "" || roles[q.Name] != q.Format || q.Repeated {
@@ -255,7 +286,7 @@ func validateScopeRequest(raw string, p *recordScopePolicy) error {
 	if uint64(len(values.Get(p.FilterParameter))) > p.MaxFilterBytes {
 		return errors.New("client filter exceeds policy bound")
 	}
-	if p.ProjectionParameter != "" && values.Get(p.ProjectionParameter) != "" {
+	if p.Transport != nativeMembershipTransport && p.ProjectionParameter != "" && values.Get(p.ProjectionParameter) != "" {
 		seen := map[string]bool{}
 		for _, field := range strings.Split(values.Get(p.ProjectionParameter), ",") {
 			root, _, nested := strings.Cut(field, ".")
@@ -275,17 +306,34 @@ func validateScopeRequest(raw string, p *recordScopePolicy) error {
 	if p.Transport == "header-json" {
 		return nil
 	}
-	if _, _, err = scopeClientFilter(values.Get(p.FilterParameter), p); err != nil {
+	_, count, err := scopeClientFilter(values.Get(p.FilterParameter), p)
+	if err != nil {
 		return err
 	}
+	if p.Transport == nativeMembershipTransport {
+		if err := rejectScopeCarrier(values, p); err != nil {
+			return err
+		}
+		if uint64(count)+2 > p.MaxExpressions {
+			return errors.New("client filter exceeds native expression budget")
+		}
+	}
 	if p.SortParameter != "" && values.Get(p.SortParameter) != "" {
-		for _, field := range strings.Split(values.Get(p.SortParameter), ",") {
-			if strings.HasPrefix(field, "+") || strings.HasPrefix(field, "-") {
-				field = field[1:]
-			}
-			if !containsField(p.AllowedFields, field) {
-				return errors.New("sort field is not allowed")
-			}
+		return validateSortQuery(values.Get(p.SortParameter), p.AllowedFields)
+	}
+	return nil
+}
+
+func validateSortQuery(raw string, fields []string) error {
+	if raw == "" {
+		return nil
+	}
+	for _, field := range strings.Split(raw, ",") {
+		if strings.HasPrefix(field, "+") || strings.HasPrefix(field, "-") {
+			field = field[1:]
+		}
+		if !containsField(fields, field) {
+			return errors.New("sort field is not allowed")
 		}
 	}
 	return nil
@@ -299,6 +347,9 @@ func applyRecordScope(raw string, p *recordScopePolicy, scope *recordScope) (str
 	}
 	if scope == nil || scope.IDs == nil || uint64(len(scope.IDs)) > p.MaxIDs {
 		return "", errors.New("missing or oversized record scope")
+	}
+	if p.Transport == nativeMembershipTransport {
+		return applyNativeMembership(raw, p, scope)
 	}
 	if p.Mutation && raw != "" {
 		return "", errors.New("mutation scope does not accept query parameters")
@@ -350,7 +401,11 @@ func applyRecordScope(raw string, p *recordScopePolicy, scope *recordScope) (str
 	if uint64(len(combined)) > p.MaxFilterBytes {
 		return "", errors.New("combined filter exceeds policy bound")
 	}
-	replacement := strings.ReplaceAll(url.QueryEscape(p.FilterParameter), "+", "%20") + "=" + strings.ReplaceAll(url.QueryEscape(combined), "+", "%20")
+	return replaceQueryParameter(raw, p.FilterParameter, combined)
+}
+
+func replaceQueryParameter(raw, name, value string) (string, error) {
+	replacement := strings.ReplaceAll(url.QueryEscape(name), "+", "%20") + "=" + strings.ReplaceAll(url.QueryEscape(value), "+", "%20")
 	// Only the declared filter value changes. Every other raw query pair keeps
 	// its byte spelling and order, including percent escape case and plus signs.
 	pieces := strings.Split(raw, "&")
@@ -361,7 +416,7 @@ func applyRecordScope(raw string, p *recordScopePolicy, scope *recordScope) (str
 		if e != nil {
 			return "", e
 		}
-		if decoded == p.FilterParameter {
+		if decoded == name {
 			if replaced {
 				return "", errors.New("duplicate filter")
 			}
