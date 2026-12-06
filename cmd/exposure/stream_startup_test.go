@@ -169,6 +169,10 @@ func TestStreamAppStartupAndShutdown(t *testing.T) {
 				if getErr != nil {
 					return 0
 				}
+				if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+					resp.Body.Close()
+					return 0
+				}
 				resp.Body.Close()
 				return resp.StatusCode
 			}
@@ -241,6 +245,7 @@ func TestStreamAppStartupAndShutdown(t *testing.T) {
 				conn.Close()
 				t.Fatal("disabled stream listener accepted connection")
 			}
+			client.CloseIdleConnections()
 			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 				t.Fatal(err)
 			}
