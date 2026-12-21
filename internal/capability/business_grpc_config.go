@@ -4,18 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net"
-	"os"
-	"strconv"
+	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/mrchypark/exposure/internal/contracts"
-	"github.com/mrchypark/exposure/internal/pdppb"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
 )
 
 // businessFile is an operator-reviewed, startup-only allowlist. Descriptor
@@ -37,6 +31,7 @@ type BusinessServer struct {
 	server   *grpc.Server
 	listener net.Listener
 	draft    *businessDraft
+	close    sync.Once
 }
 
 // NewBusinessServer reads and validates a bounded immutable startup file.
@@ -49,22 +44,9 @@ func (p *Proxy) newBusinessServer(path string, reserved net.Listener) (*Business
 	if p == nil || p.learner == nil || p.cfg.CredentialMode != "goauthy" || p.cfg.GoauthyUserClientID == "" || p.cfg.GoauthyUserResourceAudience == "" {
 		return nil, errors.New("business gRPC requires learner gRPC and Goauthy USER profile")
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("business gRPC file must be regular")
-	}
-	f, err := os.Open(path)
+	b, err := readImmutableJSONFile(path, grpcPayloadLimit)
 	if err != nil {
 		return nil, err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return nil, errors.New("business gRPC file changed")
-	}
-	b, err := io.ReadAll(io.LimitReader(f, grpcPayloadLimit+1))
-	if err != nil || len(b) == 0 || len(b) > grpcPayloadLimit || !utf8.Valid(b) || rejectDuplicateJSONKeys(b) != nil {
-		return nil, errors.New("invalid business gRPC file")
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(b, &fields) != nil || !exactKeys(fields, "listen", "upstream", "catalogDigest", "maxMessageBytes", "methods") {
@@ -113,34 +95,22 @@ func (p *Proxy) newBusinessServer(path string, reserved net.Listener) (*Business
 		d.upstream.Close()
 		return nil, err
 	}
-	listener := reserved
-	if listener != nil {
-		if listener.Addr().Network() != "tcp" || listener.Addr().String() != c.Listen {
-			d.upstream.Close()
-			return nil, errors.New("reserved listener mismatch")
-		}
-	} else {
-		listener, err = net.Listen("tcp", c.Listen)
-		if err != nil {
-			d.upstream.Close()
-			return nil, fmt.Errorf("business listener: %w", err)
-		}
+	listener, err := bindReservedLoopback(c.Listen, reserved, "business")
+	if err != nil {
+		d.upstream.Close()
+		return nil, err
 	}
 	return &BusinessServer{server: server, listener: listener, draft: d}, nil
 }
 
-func loopbackAddress(addr string, allowZero bool) bool {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	n, e := strconv.Atoi(port)
-	return ip != nil && ip.IsLoopback() && e == nil && n >= 0 && n <= 65535 && (allowZero || n > 0) && strconv.Itoa(n) == port
-}
-
 func (s *BusinessServer) Serve() error { return s.server.Serve(s.listener) }
-func (s *BusinessServer) Close()       { s.server.Stop(); s.listener.Close(); s.draft.upstream.Close() }
+func (s *BusinessServer) Close() {
+	s.close.Do(func() {
+		stopGRPCServerBounded(s.server, grpcShutdownGrace)
+		_ = s.listener.Close()
+		_ = s.draft.upstream.Close()
+	})
+}
 
 // Ready fetches a fresh pinned catalog and confirms every configured method.
 func (s *BusinessServer) Ready(parent context.Context) bool {
@@ -148,14 +118,11 @@ func (s *BusinessServer) Ready(parent context.Context) bool {
 		return false
 	}
 	d := s.draft
-	ctx, cancel := context.WithTimeout(parent, d.proxy.learner.timeout)
-	defer cancel()
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-grant-app-auth-key", d.proxy.cfg.AppAuthKey))
-	response, err := d.proxy.learner.client.GetGrpcCatalog(ctx, &pdppb.CatalogRequest{ProviderId: d.proxy.cfg.ProviderID})
+	rawCatalog, err := d.proxy.learner.grpcCatalog(parent, d.proxy.cfg.ProviderID, d.proxy.cfg.AppAuthKey)
 	if err != nil {
 		return false
 	}
-	cat, err := parseBusinessCatalog(response.GetCatalogJson(), d.proxy.cfg.ProviderID, d.proxy.cfg.PepClientID, d.catalogPin, time.Now().UTC())
+	cat, err := parseBusinessCatalog(rawCatalog, d.proxy.cfg.ProviderID, d.proxy.cfg.PepClientID, d.catalogPin, time.Now().UTC())
 	if err != nil {
 		return false
 	}

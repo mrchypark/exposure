@@ -53,5 +53,4 @@ not live Goauthy or an IED deployment. See the
 Runtime versions, catalog generations and pins still require coordinated rollout;
 local integration is not proof of a live deployment or production-cloud parity.
 
-See the [README](../README.md), [Grant management](grant-management.md), and
-[local fixture runbook](local-patch-auth.md).
+See the [README](../README.md) and [Grant management](grant-management.md).

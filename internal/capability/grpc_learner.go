@@ -106,3 +106,51 @@ func (g *grpcLearner) decide(ctx context.Context, evidence []byte, authorization
 	}
 	return r.GetDecisionJson(), 0, nil
 }
+
+func (g *grpcLearner) grpcCatalog(ctx context.Context, provider, appKey string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-grant-app-auth-key", appKey))
+	r, err := g.client.GetGrpcCatalog(ctx, &pdppb.CatalogRequest{ProviderId: provider})
+	if err != nil {
+		return nil, err
+	}
+	if len(r.GetCatalogJson()) > grpcPayloadLimit {
+		return nil, fmt.Errorf("catalog exceeds limit")
+	}
+	return r.GetCatalogJson(), nil
+}
+
+func (g *grpcLearner) decideGrpc(ctx context.Context, evidence []byte, authorization, org, appKey string) ([]byte, error) {
+	if len(evidence) > grpcPayloadLimit {
+		return nil, fmt.Errorf("evidence exceeds limit")
+	}
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-grant-app-auth-key", appKey, "authorization", authorization, "x-organization-id", org))
+	r, err := g.client.DecideGrpc(ctx, &pdppb.DecisionRequest{EvidenceJson: evidence})
+	if err != nil {
+		return nil, err
+	}
+	if len(r.GetDecisionJson()) > 64<<10 {
+		return nil, fmt.Errorf("decision exceeds limit")
+	}
+	return r.GetDecisionJson(), nil
+}
+
+func (g *grpcLearner) batchCheckProviderUser(ctx context.Context, provider string, checks []byte, authorization, org, appKey string) ([]byte, error) {
+	if len(checks) > grpcPayloadLimit {
+		return nil, fmt.Errorf("checks exceed limit")
+	}
+	ctx, cancel := context.WithTimeout(ctx, g.timeout)
+	defer cancel()
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-grant-app-auth-key", appKey, "authorization", authorization, "x-organization-id", org))
+	r, err := g.client.BatchCheckProviderUser(ctx, &pdppb.ProviderUserBatchRequest{ProviderId: provider, ChecksJson: checks})
+	if err != nil {
+		return nil, err
+	}
+	if len(r.GetDecisionJson()) > 64<<10 {
+		return nil, fmt.Errorf("decision exceeds limit")
+	}
+	return r.GetDecisionJson(), nil
+}

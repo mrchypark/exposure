@@ -3,13 +3,9 @@ package capability
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net"
-	"os"
 	"sync"
 	"sync/atomic"
-	"unicode/utf8"
 
 	"google.golang.org/grpc"
 )
@@ -50,22 +46,9 @@ func (p *Proxy) newStreamServer(path string, reserved net.Listener) (*StreamServ
 	if p == nil || p.learner == nil {
 		return nil, errors.New("stream requires a gRPC learner")
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("stream configuration must be a regular file")
-	}
-	f, err := os.Open(path)
+	b, err := readImmutableJSONFile(path, grpcPayloadLimit)
 	if err != nil {
 		return nil, err
-	}
-	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
-		return nil, errors.New("stream configuration changed")
-	}
-	b, err := io.ReadAll(io.LimitReader(f, grpcPayloadLimit+1))
-	if err != nil || len(b) == 0 || len(b) > grpcPayloadLimit || !utf8.Valid(b) || rejectDuplicateJSONKeys(b) != nil {
-		return nil, errors.New("invalid stream configuration")
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(b, &fields) != nil || !exactKeys(fields, "scope", "listen", "upstream", "method", "descriptor", "descriptorDigest", "organization", "action", "resourceType", "resourceSelector", "selectors", "fixedSelectors", "maxWireBytes", "maxFrames") {
@@ -79,18 +62,10 @@ func (p *Proxy) newStreamServer(path string, reserved net.Listener) (*StreamServ
 	if err != nil {
 		return nil, err
 	}
-	listener := reserved
-	if listener != nil {
-		if listener.Addr().Network() != "tcp" || listener.Addr().String() != c.Listen {
-			relay.upstream.Close()
-			return nil, errors.New("reserved listener mismatch")
-		}
-	} else {
-		listener, err = net.Listen("tcp", c.Listen)
-		if err != nil {
-			relay.upstream.Close()
-			return nil, fmt.Errorf("stream listener: %w", err)
-		}
+	listener, err := bindReservedLoopback(c.Listen, reserved, "stream")
+	if err != nil {
+		relay.upstream.Close()
+		return nil, err
 	}
 	return &StreamServer{server: relay.server(), listener: listener, relay: relay}, nil
 }
@@ -106,8 +81,8 @@ func (s *StreamServer) Listening() bool { return s != nil && s.active.Load() }
 func (s *StreamServer) Close() {
 	s.close.Do(func() {
 		s.active.Store(false)
-		s.server.Stop()
-		s.listener.Close()
-		s.relay.upstream.Close()
+		stopGRPCServerBounded(s.server, grpcShutdownGrace)
+		_ = s.listener.Close()
+		_ = s.relay.upstream.Close()
 	})
 }

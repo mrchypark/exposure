@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -149,7 +150,10 @@ func TestStreamAppStartupAndShutdown(t *testing.T) {
 					cmd.Env = append(cmd.Env, entry)
 				}
 			}
-			cmd.Env = append(cmd.Env, "EXPOSURE_TEST_STREAM_PROCESS=1", "EXPOSURE_PROXY_ENABLED=true", "EXPOSURE_PROVIDER_AUTHORIZATION_MODE=forward-user", "EXPOSURE_DATA_ADDR="+addresses[0], "EXPOSURE_ADMIN_ADDR="+addresses[1], "EXPOSURE_PROVIDER_ID=provider", "EXPOSURE_PEP_CLIENT_ID=pep", "EXPOSURE_PROVIDER_ORIGIN=http://127.0.0.1:12345", "EXPOSURE_EXPECTED_CATALOG_DIGEST="+digest, "EXPOSURE_GRANT_APP_AUTH_KEY=fixture-key", "EXPOSURE_AUTHN_LIMITER_KEY=fixture-limiter", "EXPOSURE_GRANT_GRPC_TARGET="+pdpListener.Addr().String(), "EXPOSURE_CREDENTIAL_MODE=goauthy", "EXPOSURE_GOAUTHY_ISSUER=https://issuer.example", "EXPOSURE_GOAUTHY_USER_CLIENT_ID=client", "EXPOSURE_GOAUTHY_USER_RESOURCE_AUDIENCE=resource", "EXPOSURE_STREAM_GRPC_FILE="+streamPath)
+			var output bytes.Buffer
+			cmd.Stdout = &output
+			cmd.Stderr = &output
+			cmd.Env = append(cmd.Env, "EXPOSURE_TEST_STREAM_PROCESS=1", "EXPOSURE_PROXY_ENABLED=true", "EXPOSURE_PROVIDER_AUTHORIZATION_MODE=forward-user", "EXPOSURE_SHUTDOWN_TIMEOUT=2s", "EXPOSURE_DATA_ADDR="+addresses[0], "EXPOSURE_ADMIN_ADDR="+addresses[1], "EXPOSURE_PROVIDER_ID=provider", "EXPOSURE_PEP_CLIENT_ID=pep", "EXPOSURE_PROVIDER_ORIGIN=http://127.0.0.1:12345", "EXPOSURE_EXPECTED_CATALOG_DIGEST="+digest, "EXPOSURE_GRANT_APP_AUTH_KEY=fixture-key", "EXPOSURE_AUTHN_LIMITER_KEY=fixture-limiter", "EXPOSURE_GRANT_GRPC_TARGET="+pdpListener.Addr().String(), "EXPOSURE_CREDENTIAL_MODE=goauthy", "EXPOSURE_GOAUTHY_ISSUER=https://issuer.example", "EXPOSURE_GOAUTHY_USER_CLIENT_ID=client", "EXPOSURE_GOAUTHY_USER_RESOURCE_AUDIENCE=resource", "EXPOSURE_STREAM_GRPC_FILE="+streamPath)
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -169,6 +173,7 @@ func TestStreamAppStartupAndShutdown(t *testing.T) {
 				if getErr != nil {
 					return 0
 				}
+				_, _ = io.Copy(io.Discard, resp.Body)
 				resp.Body.Close()
 				return resp.StatusCode
 			}
@@ -241,6 +246,7 @@ func TestStreamAppStartupAndShutdown(t *testing.T) {
 				conn.Close()
 				t.Fatal("disabled stream listener accepted connection")
 			}
+			client.CloseIdleConnections()
 			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
 				t.Fatal(err)
 			}
@@ -248,10 +254,10 @@ func TestStreamAppStartupAndShutdown(t *testing.T) {
 			case err := <-done:
 				stopped = true
 				if err != nil {
-					t.Fatalf("graceful shutdown: %v", err)
+					t.Fatalf("graceful shutdown: %v\noutput:\n%s", err, output.String())
 				}
 			case <-time.After(5 * time.Second):
-				t.Fatal("application did not stop")
+				t.Fatalf("application did not stop\noutput:\n%s", output.String())
 			}
 			for _, addr := range addresses[:3] {
 				ln, listenErr := net.Listen("tcp", addr)

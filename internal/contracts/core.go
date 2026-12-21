@@ -1,4 +1,4 @@
-// Package contracts owns Exposure's closed simple-read wire contract.
+// Package contracts provides Exposure's strict JSON decoding and digest helpers.
 package contracts
 
 import (

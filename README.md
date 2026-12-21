@@ -214,10 +214,8 @@ protocol mode, not a service-name exception. See the
 [organization-context contract](docs/organization-context.md) for optional context
 and deployment compatibility requirements.
 
-See [generic auth configuration](deploy/generic-auth.env.example),
-[internal provider scope](docs/internal-provider-scope.md), and the
-[local integration fixture](docs/local-patch-auth.md). The latter uses named
-services as test data, not built-in routing or production prerequisites.
+See [generic auth configuration](deploy/generic-auth.env.example) and
+[internal provider scope](docs/internal-provider-scope.md).
 
 `EXPOSURE_DATA_ADDR` and `EXPOSURE_ADMIN_ADDR` must differ. Size, timeout and
 concurrency limits have fail-closed defaults in `internal/config`.
@@ -225,42 +223,7 @@ concurrency limits have fail-closed defaults in `internal/config`.
 are per-process, not cluster-wide quotas. Peer entries expire after one hour;
 the bounded 4,096-entry map evicts its deterministic least-recently-used entry.
 
-## Legacy simple-read mode
-
-With capability mode disabled, the separate legacy mode serves only:
-
-- `GET /healthz`
-- `GET /readyz`
-- `GET /v1/exposures/{exposureId}/resources/{resourceId}`
-
-It reads Compos at fixed `http://127.0.0.1:7878` after a bound Grant decision,
-and returns only scalar leaves from the immutable startup projection. It
-requires `EXPOSURE_GRANT_LEARNER_URL`, `EXPOSURE_READ_ARTIFACTS_FILE`, and
-`EXPOSURE_GRANT_APP_AUTH_KEY`. Its user bearer goes to Grant, not Compos. This
-legacy behavior is not a rule for generic upstream authentication.
-
-The service-specific plant artifact, operation registry, data client, URL/token
-configuration and authority-snapshot run-validator have been removed. Old
-service-specific artifacts are rejected at startup; migrate them to reviewed
-generic HTTP catalogs, not renamed artifacts. The Stage A legacy template now
-contains only its Compos projection and a new immutable ConfigMap name.
-
-Legacy missing/malformed bearer errors return `401` before dependencies. The
-legacy parser accepts case-insensitive Bearer and ASCII spaces with RFC 6750
-token syntax; the capability parser retains its stricter JWT transport contract.
-Legacy Grant errors map only bounded status, never upstream error text. Successful
-decisions must match the strict artifact/resource/request binding and expiry.
-`artifactDigest` is `sha256:` plus 64 lowercase hex characters;
-`principalDigest` is 64 lowercase hex characters without a prefix.
-
-## Deployment and verification
-
-Exposure serves internal plain HTTP. The pre-existing Gateway owns public TLS;
-the Stage A bundle attaches only an HTTPRoute and manages no Gateway, Ingress,
-certificate or key. Templates are render-only with unresolved required inputs.
-No live deployment is established by local tests. See
-[Stage A notes](deploy/stage-a-dev/README.md) and
-[reuse provenance](docs/release-provenance.md).
+## Verification
 
 The coordinated real-Grant `TestExposureOrganizationContextE2E` run passed all
 15 cases under `-race` with `EXPOSURE_SOURCE_DIR` set to this checkout. It uses a
@@ -274,7 +237,6 @@ go test -count=1 ./...
 go test -count=1 -race ./...
 go vet ./...
 go build ./...
-./deploy/stage-a-dev/test-stage-a.sh --fixture
 docker build --check .
 ```
 

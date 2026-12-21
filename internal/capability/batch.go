@@ -153,17 +153,7 @@ func batchFilePattern(pattern string) (*regexp.Regexp, error) {
 	pattern = strings.ReplaceAll(pattern, regexp.QuoteMeta("{field}"), `([A-Za-z_][A-Za-z0-9_+-]*)`)
 	return regexp.Compile("^" + pattern + "$")
 }
-func batchFieldIdentifier(value string) bool {
-	if value == "" || len(value) > 128 {
-		return false
-	}
-	for i, r := range value {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9')) {
-			return false
-		}
-	}
-	return true
-}
+func batchFieldIdentifier(value string) bool { return rootField(value) }
 func batchPointer(v any, pointer string) (any, bool) {
 	for _, part := range strings.Split(strings.TrimPrefix(pointer, "/"), "/") {
 		m, ok := v.(map[string]any)

@@ -52,6 +52,8 @@ type catalog struct {
 	ExpiresAt         string             `json:"expiresAt"`
 	AuthorizationMode string             `json:"authorizationMode,omitempty"`
 	PepPolicyRevision int64              `json:"pepPolicyRevision,omitempty"`
+	expiresAtRaw      string
+	expiresAt         time.Time
 }
 
 func (c *catalog) UnmarshalJSON(b []byte) error {
@@ -189,6 +191,7 @@ type authnLimiter struct {
 	peers                        map[string]tokenBucket
 	globalCapacity, peerCapacity float64
 	globalRefill, peerRefill     time.Duration
+	lastPrune                    time.Time
 }
 
 func New(cfg config.ProxyConfig, grant string, h *http.Client, maxConcurrent int) (*Proxy, error) {
@@ -261,6 +264,8 @@ func (p *Proxy) validateCatalog(c *catalog) error {
 	if err != nil || !exp.After(time.Now().UTC()) {
 		return errors.New("catalog expired")
 	}
+	c.expiresAtRaw = c.ExpiresAt
+	c.expiresAt = exp
 	seen := map[string]bool{}
 	for _, cap := range c.Capabilities {
 		if cap.Enabled {
@@ -397,12 +402,17 @@ func capabilityDigest(c capability) string {
 }
 func (p *Proxy) Ready() bool {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-	if p.active == nil {
+	c := p.active
+	p.mu.RUnlock()
+	if c == nil {
 		return false
 	}
-	t, e := time.Parse(time.RFC3339, p.active.ExpiresAt)
-	return e == nil && t.After(time.Now().UTC())
+	exp := c.expiresAt
+	if exp.IsZero() || c.expiresAtRaw != c.ExpiresAt {
+		t, e := time.Parse(time.RFC3339, c.ExpiresAt)
+		return e == nil && t.After(time.Now().UTC())
+	}
+	return exp.After(time.Now().UTC())
 }
 func (p *Proxy) Handler() http.Handler { return http.HandlerFunc(p.serveHTTP) }
 
@@ -655,7 +665,8 @@ func readJSONBody(r *http.Request, policy requestPolicy, max int64) ([]byte, err
 	if policy.Body != "json" || policy.MaxBytes > uint64(max) {
 		return nil, errors.New("body policy")
 	}
-	if mediaType := strings.Split(r.Header.Get("Content-Type"), ";")[0]; mediaType != "application/json" {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
 		return nil, errors.New("JSON content type required")
 	}
 	b, err := io.ReadAll(io.LimitReader(r.Body, int64(policy.MaxBytes)+1))
@@ -961,7 +972,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		CanonicalQueryDigest     string          `json:"canonicalQueryDigest"`
 		ForwardedHeaderDigest    string          `json:"forwardedHeaderDigest"`
 		BodyDigest               string          `json:"bodyDigest"`
-		BodyLength               int             `json:"bodyLength"`
+		BodyLength               int64           `json:"bodyLength"`
 		ProviderCredentialDigest string          `json:"providerCredentialDigest"`
 		ProviderSubject          string          `json:"providerSubject"`
 		ProviderAudience         string          `json:"providerAudience"`
@@ -978,13 +989,17 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	if strictJSON(out, &d) != nil {
 		return decisionError{502, "dependency_unavailable"}
 	}
-	var responseFields map[string]json.RawMessage
-	if json.Unmarshal(out, &responseFields) != nil {
+	if aliased, fallback := hasCaseAliasedPolicyKey(out); aliased {
 		return decisionError{502, "dependency_unavailable"}
-	}
-	for key := range responseFields {
-		if (strings.EqualFold(key, "wireVersion") && key != "wireVersion") || (strings.EqualFold(key, "pepPolicyRevision") && key != "pepPolicyRevision") {
+	} else if fallback {
+		var responseFields map[string]json.RawMessage
+		if json.Unmarshal(out, &responseFields) != nil {
 			return decisionError{502, "dependency_unavailable"}
+		}
+		for key := range responseFields {
+			if (strings.EqualFold(key, "wireVersion") && key != "wireVersion") || (strings.EqualFold(key, "pepPolicyRevision") && key != "pepPolicyRevision") {
+				return decisionError{502, "dependency_unavailable"}
+			}
 		}
 	}
 	if c.AuthorizationMode == "user" {
@@ -1001,7 +1016,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	if d.ResponseDigest != responseDigest || d.ResponseLength != responseLength || d.ResponseReferencesDigest != refsDigest {
 		return decisionError{502, "dependency_unavailable"}
 	}
-	if d.Reason == "" || d.ActionID != *cap.ActionID || d.ResourceType != cap.Resource.Type || d.ResourceID != resourceID || !contracts.IsPrincipalDigest(d.PrincipalDigest) || d.ProviderID != p.cfg.ProviderID || d.PepClientID != p.cfg.PepClientID || d.CatalogGeneration != c.Generation || d.CatalogDigest != c.CatalogDigest || d.CapabilityID != cap.CapabilityID || d.CapabilityVersion != cap.Version || d.ContractDigest != cap.ContractDigest || d.Method != cap.Method || d.CanonicalPath != r.URL.EscapedPath() || d.CanonicalQueryDigest != queryDigest || d.ForwardedHeaderDigest != headerDigest || d.BodyDigest != bodyDigest || int64(d.BodyLength) != body.length() || d.ProviderCredentialDigest != credentialDigest || d.ProviderSubject != subject || d.ProviderAudience != audience || d.RequestBinding != requestBinding {
+	if d.Reason == "" || d.ActionID != *cap.ActionID || d.ResourceType != cap.Resource.Type || d.ResourceID != resourceID || !contracts.IsPrincipalDigest(d.PrincipalDigest) || d.ProviderID != p.cfg.ProviderID || d.PepClientID != p.cfg.PepClientID || d.CatalogGeneration != c.Generation || d.CatalogDigest != c.CatalogDigest || d.CapabilityID != cap.CapabilityID || d.CapabilityVersion != cap.Version || d.ContractDigest != cap.ContractDigest || d.Method != cap.Method || d.CanonicalPath != r.URL.EscapedPath() || d.CanonicalQueryDigest != queryDigest || d.ForwardedHeaderDigest != headerDigest || d.BodyDigest != bodyDigest || d.BodyLength != body.length() || d.ProviderCredentialDigest != credentialDigest || d.ProviderSubject != subject || d.ProviderAudience != audience || d.RequestBinding != requestBinding {
 		return decisionError{502, "dependency_unavailable"}
 	}
 	issued, issuedErr := time.Parse(time.RFC3339, d.IssuedAt)
@@ -1296,7 +1311,10 @@ func (l *authnLimiter) allow(remote, capabilityID string, now time.Time) (int, b
 	peer := hex.EncodeToString(mac.Sum(nil)[:8])
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.pruneStale(now)
+	if len(l.peers) >= maxAuthnPeers || now.Sub(l.lastPrune) >= time.Minute {
+		l.pruneStale(now)
+		l.lastPrune = now
+	}
 	l.global = refill(l.global, l.globalCapacity, l.globalRefill, now)
 	bucket, knownPeer := l.peers[peer]
 	if !knownPeer && len(l.peers) >= maxAuthnPeers {
@@ -1465,8 +1483,9 @@ func userBearerIdentity(r *http.Request, cfg config.ProxyConfig, allowOrgless bo
 		return "", "", "", "", errors.New("invalid user audience")
 	}
 	// This is only an echo hint; Grant compares it with online token evidence.
-	cfg.GoauthyApplicationID = audience
-	return bearerIdentityWithOrganization(r, cfg, allowOrgless)
+	userCfg := cfg
+	userCfg.GoauthyApplicationID = audience
+	return bearerIdentityWithOrganization(r, userCfg, allowOrgless)
 }
 func bearerIdentityWithOrganization(r *http.Request, cfg config.ProxyConfig, allowOrgless bool) (string, string, string, string, error) {
 	if len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Cookie") != "" || r.URL.Query().Get("access_token") != "" || connectionNominates(r.Header, "Authorization") {

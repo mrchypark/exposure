@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,21 +9,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/mrchypark/exposure/internal/capability"
 	"github.com/mrchypark/exposure/internal/config"
-	"github.com/mrchypark/exposure/internal/contracts"
-	"github.com/mrchypark/exposure/internal/dependency"
-	"github.com/mrchypark/exposure/internal/engine"
-	"github.com/mrchypark/exposure/internal/grantclient"
-	"github.com/mrchypark/exposure/internal/httpapi"
-	"github.com/mrchypark/exposure/internal/readartifact"
-	"github.com/mrchypark/exposure/internal/readiness"
-	"github.com/mrchypark/exposure/internal/service"
-	"github.com/mrchypark/exposure/internal/source"
 )
 
 func main() {
@@ -40,62 +30,10 @@ func run() error {
 		return err
 	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, nil)))
-	if cfg.Proxy.Enabled {
-		return runCapabilityProxy(cfg)
+	if !cfg.Proxy.Enabled {
+		return fmt.Errorf("EXPOSURE_PROXY_ENABLED=true is required")
 	}
-
-	grant := grantclient.New(cfg.LearnerURL, internalHTTPClient(cfg), cfg.DependencyTimeout, int64(cfg.MaxResponseBytes))
-	artifactPath, appKey := os.Getenv("EXPOSURE_READ_ARTIFACTS_FILE"), os.Getenv("EXPOSURE_GRANT_APP_AUTH_KEY")
-	if artifactPath == "" || appKey == "" {
-		return fmt.Errorf("EXPOSURE_READ_ARTIFACTS_FILE and EXPOSURE_GRANT_APP_AUTH_KEY are required")
-	}
-	artifacts, err := loadReadArtifacts(artifactPath)
-	if err != nil {
-		return err
-	}
-
-	compos := engine.New("http://127.0.0.1:7878", internalHTTPClient(cfg), cfg.DependencyTimeout, int64(cfg.MaxResponseBytes))
-	svc, err := service.New(artifacts, grant, source.New(compos), appKey)
-	if err != nil {
-		return err
-	}
-
-	srv := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           httpapi.New(svc, readiness.New(), int64(cfg.MaxResponseBytes), cfg.MaxConcurrent).Handler(),
-		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
-		ReadTimeout:       cfg.ReadTimeout,
-		WriteTimeout:      cfg.WriteTimeout,
-		IdleTimeout:       cfg.IdleTimeout,
-		MaxHeaderBytes:    cfg.MaxHeaderBytes,
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	errch := make(chan error, 1)
-	go func() {
-		ln, listenErr := net.Listen("tcp", srv.Addr)
-		if listenErr != nil {
-			errch <- listenErr
-			return
-		}
-		errch <- srv.Serve(ln)
-	}()
-
-	var serveErr error
-	select {
-	case serveErr = <-errch:
-	case <-ctx.Done():
-	}
-	shutdown, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(shutdown); err != nil {
-		return err
-	}
-	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		return serveErr
-	}
-	return nil
+	return runCapabilityProxy(cfg)
 }
 
 // runCapabilityProxy serves only the configured provider's pinned catalog.
@@ -167,18 +105,28 @@ func runCapabilityProxy(cfg config.Config) error {
 	}
 	select {
 	case err = <-errs:
+		stop()
 	case <-ctx.Done():
-	}
-	if business != nil {
-		business.Close()
-	}
-	if stream != nil {
-		stream.Close()
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
-	dataErr := data.Shutdown(shutdown)
-	adminErr := admin.Shutdown(shutdown)
+	var (
+		wg       sync.WaitGroup
+		dataErr  error
+		adminErr error
+	)
+	if business != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); business.Close() }()
+	}
+	if stream != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); stream.Close() }()
+	}
+	wg.Add(2)
+	go func() { defer wg.Done(); dataErr = data.Shutdown(shutdown) }()
+	go func() { defer wg.Done(); adminErr = admin.Shutdown(shutdown) }()
+	wg.Wait()
 	if dataErr != nil {
 		return dataErr
 	}
@@ -227,50 +175,9 @@ func minDuration(a, b time.Duration) time.Duration {
 	return b
 }
 
-func loadReadArtifacts(path string) ([]readartifact.Artifact, error) {
-	b, err := os.ReadFile(filepath.Clean(path))
-	if err != nil {
-		return nil, err
-	}
-	var raw []json.RawMessage
-	if err := contracts.StrictDecode(b, &raw); err != nil {
-		return nil, err
-	}
-	if len(raw) == 0 {
-		return nil, fmt.Errorf("read artifacts empty")
-	}
-	out := make([]readartifact.Artifact, 0, len(raw))
-	seen := map[string]bool{}
-	for _, item := range raw {
-		artifact, err := readartifact.Parse(item)
-		if err != nil {
-			return nil, err
-		}
-		if seen[artifact.ExposureID()] {
-			return nil, fmt.Errorf("duplicate read artifact")
-		}
-		seen[artifact.ExposureID()] = true
-		out = append(out, artifact)
-	}
-	return out, nil
-}
-
-func internalHTTPClient(cfg config.Config) *http.Client {
-	transport := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   16,
-		IdleConnTimeout:       60 * time.Second,
-		ResponseHeaderTimeout: cfg.DependencyTimeout,
-	}
-	return dependency.NewHTTPClient(cfg.DependencyTimeout, transport)
-}
-
-// The wildcard PEP has a transport separate from legacy dependencies: it never
-// honors proxy environment variables, never decompresses, never redirects and
-// disables keep-alive retry opportunities.  Each provider request is one send.
+// The wildcard PEP transport never honors proxy environment variables, never
+// decompresses, never redirects, and disables keep-alive retry opportunities.
+// Each provider request is one send.
 func proxyHTTPClient(cfg config.Config) *http.Client {
 	transport := &http.Transport{Proxy: nil, DialContext: (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext, ForceAttemptHTTP2: false, DisableCompression: true, DisableKeepAlives: true, ResponseHeaderTimeout: cfg.DependencyTimeout}
 	return &http.Client{Timeout: cfg.DependencyTimeout, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

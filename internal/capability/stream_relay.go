@@ -7,21 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
-	"github.com/mrchypark/exposure/internal/pdppb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 const (
@@ -92,25 +85,7 @@ func newStreamPilot(p *Proxy, target, method string, descriptor []byte, digest, 
 }
 
 func serverStreamMethod(raw []byte, method string) bool {
-	var set descriptorpb.FileDescriptorSet
-	if len(raw) == 0 || proto.Unmarshal(raw, &set) != nil {
-		return false
-	}
-	files, err := protodesc.NewFiles(&set)
-	parts := strings.Split(strings.TrimPrefix(method, "/"), "/")
-	if err != nil || !strings.HasPrefix(method, "/") || len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return false
-	}
-	found, err := files.FindDescriptorByName(protoreflect.FullName(parts[0]))
-	if err != nil {
-		return false
-	}
-	svc, ok := found.(protoreflect.ServiceDescriptor)
-	if !ok {
-		return false
-	}
-	m := svc.Methods().ByName(protoreflect.Name(parts[1]))
-	return m != nil && !m.IsStreamingClient() && m.IsStreamingServer()
+	return validateMethodDescriptor(raw, "", method, false, true) == nil
 }
 
 func streamSelectorValue(s string) bool {
@@ -126,7 +101,7 @@ func streamSelectorValue(s string) bool {
 }
 
 func (s *streamPilot) server() *grpc.Server {
-	return grpc.NewServer(grpc.StatsHandler(rejectCompressedStats{}), grpc.ForceServerCodec(rawRPCCodec{}), grpc.UnknownServiceHandler(s.handler), grpc.MaxRecvMsgSize(streamRequestMax), grpc.MaxSendMsgSize(streamFrameWireMax), grpc.MaxConcurrentStreams(16))
+	return newRawGRPCServer(s.handler, streamRequestMax, streamFrameWireMax, 16)
 }
 
 func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
@@ -184,10 +159,7 @@ func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
 		}
 		out.Set(key, values[0])
 	}
-	request := &http.Request{Header: http.Header{}, URL: &url.URL{}}
-	request.Header.Set("Authorization", strings.TrimSpace(md.Get("authorization")[0]))
-	request.Header.Set("X-Organization-ID", s.org)
-	auth, org, _, _, err := userBearerIdentity(request, s.proxy.cfg, false)
+	auth, org, _, _, err := extractGoauthyUserBearer(md.Get("authorization")[0], s.org, s.proxy.cfg)
 	if err != nil || org != s.org {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
@@ -241,37 +213,70 @@ func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
 	}
 }
 
+type streamCheckResource struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Type     string `json:"type"`
+}
+
+type streamCheckItem struct {
+	Action   string              `json:"action"`
+	Resource streamCheckResource `json:"resource"`
+}
+
+type streamCheckBatch struct {
+	Checks []streamCheckItem `json:"checks"`
+}
+
+type streamCheckResultItem struct {
+	Allowed *bool   `json:"allowed"`
+	Reason  *string `json:"reason"`
+}
+
+type streamCheckResponse struct {
+	Results           []streamCheckResultItem `json:"results"`
+	PepPolicyRevision *int64                  `json:"pepPolicyRevision"`
+}
+
 func (s *streamPilot) check(ctx context.Context, auth, org, resourceID string) error {
-	body, err := json.Marshal(map[string]any{"checks": []any{map[string]any{"action": s.action, "resource": map[string]string{"provider": s.provider, "type": s.resource, "id": resourceID}}}})
+	body, err := json.Marshal(streamCheckBatch{
+		Checks: []streamCheckItem{{
+			Action:   s.action,
+			Resource: streamCheckResource{Provider: s.provider, Type: s.resource, ID: resourceID},
+		}},
+	})
 	if err != nil {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.proxy.learner.timeout)
-	defer cancel()
-	callCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("x-grant-app-auth-key", s.proxy.cfg.AppAuthKey, "authorization", auth, "x-organization-id", org))
-	resp, err := s.proxy.learner.client.BatchCheckProviderUser(callCtx, &pdppb.ProviderUserBatchRequest{ProviderId: s.provider, ChecksJson: body})
-	if err != nil || len(resp.GetDecisionJson()) > 64<<10 || rejectDuplicateJSONKeys(resp.GetDecisionJson()) != nil {
+	decisionJSON, err := s.proxy.learner.batchCheckProviderUser(ctx, s.provider, body, auth, org, s.proxy.cfg.AppAuthKey)
+	if err != nil {
+		return status.Error(codes.Unavailable, "authorization unavailable")
+	}
+	if allowed, reason, _, ok, handled := decodeStreamCheckFast(decisionJSON); handled {
+		if !ok || reason == "" {
+			return status.Error(codes.Unavailable, "authorization unavailable")
+		}
+		if !allowed {
+			return status.Error(codes.PermissionDenied, "denied")
+		}
+		return nil
+	}
+	if rejectDuplicateJSONKeys(decisionJSON) != nil {
 		return status.Error(codes.Unavailable, "authorization unavailable")
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(resp.GetDecisionJson(), &fields) != nil || !exactKeys(fields, "results", "pepPolicyRevision") {
+	if json.Unmarshal(decisionJSON, &fields) != nil || !exactKeys(fields, "results", "pepPolicyRevision") {
 		return status.Error(codes.Unavailable, "authorization unavailable")
 	}
 	var checks []map[string]json.RawMessage
 	if json.Unmarshal(fields["results"], &checks) != nil || len(checks) != 1 || !exactKeys(checks[0], "allowed", "reason") {
 		return status.Error(codes.Unavailable, "authorization unavailable")
 	}
-	var result struct {
-		Results []struct {
-			Allowed bool   `json:"allowed"`
-			Reason  string `json:"reason"`
-		} `json:"results"`
-		PepPolicyRevision int64 `json:"pepPolicyRevision"`
-	}
-	if strictJSON(resp.GetDecisionJson(), &result) != nil || len(result.Results) != 1 || result.PepPolicyRevision <= 0 || result.Results[0].Reason == "" {
+	var result streamCheckResponse
+	if strictJSON(decisionJSON, &result) != nil || len(result.Results) != 1 || result.PepPolicyRevision == nil || *result.PepPolicyRevision <= 0 || result.Results[0].Allowed == nil || result.Results[0].Reason == nil || *result.Results[0].Reason == "" {
 		return status.Error(codes.Unavailable, "authorization unavailable")
 	}
-	if !result.Results[0].Allowed {
+	if !*result.Results[0].Allowed {
 		return status.Error(codes.PermissionDenied, "denied")
 	}
 	return nil
