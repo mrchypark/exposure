@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -197,7 +198,7 @@ func extractGoauthyUserBearer(rawAuth, org string, cfg config.ProxyConfig) (auth
 	if cfg.CredentialMode != "goauthy" {
 		return "", "", "", "", errors.New("user policy requires Goauthy")
 	}
-	auth = strings.TrimSpace(rawAuth)
+	auth = rawAuth
 	if !strings.HasPrefix(auth, "Bearer ") || strings.Count(auth, " ") != 1 || org == "" {
 		return "", "", "", "", errors.New("auth")
 	}
@@ -215,7 +216,7 @@ func extractGoauthyUserBearer(rawAuth, org string, cfg config.ProxyConfig) (auth
 		return "", "", "", "", errors.New("jwt")
 	}
 	var hdr map[string]any
-	if json.Unmarshal(header, &hdr) != nil {
+	if json.Unmarshal(header, &hdr) != nil || hdr == nil {
 		return "", "", "", "", errors.New("jwt")
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -231,7 +232,7 @@ func extractGoauthyUserBearer(rawAuth, org string, cfg config.ProxyConfig) (auth
 		Azp string          `json:"azp"`
 		Aud json.RawMessage `json:"aud"`
 	}
-	if json.Unmarshal(payload, &claims) != nil || !validPathToken(claims.Sub) {
+	if json.Unmarshal(payload, &claims) != nil || !validGoauthySubject(claims.Sub) {
 		return "", "", "", "", errors.New("jwt")
 	}
 	if cfg.GoauthyUserClientID != "" || cfg.GoauthyUserResourceAudience != "" {
@@ -243,7 +244,7 @@ func extractGoauthyUserBearer(rawAuth, org string, cfg config.ProxyConfig) (auth
 			return "", "", "", "", errors.New("invalid user profile")
 		}
 		for key := range fields {
-			for _, name := range []string{"aud", "azp", "iss"} {
+			for _, name := range []string{"aud", "azp", "iss", "sub"} {
 				if strings.EqualFold(key, name) && key != name {
 					return "", "", "", "", errors.New("invalid profile claim spelling")
 				}
@@ -292,6 +293,10 @@ func mapLearnerGRPCError(err error) error {
 	}
 }
 
+func validGoauthySubject(sub string) bool {
+	return sub != "" && strings.TrimSpace(sub) == sub && len(sub) <= 512 && utf8.ValidString(sub) && strings.IndexFunc(sub, func(r rune) bool { return r < 32 || r == 127 }) < 0
+}
+
 // skipJSONWS advances i past RFC 8259 JSON whitespace.
 func skipJSONWS(b []byte, i int) int {
 	for i < len(b) {
@@ -318,6 +323,9 @@ func scanSimpleJSONString(b []byte, i int) (val string, next int, hasEscape bool
 	for i < len(b) {
 		c := b[i]
 		if c == '"' {
+			if !utf8.Valid(b[start:i]) {
+				return "", 0, false, false
+			}
 			return string(b[start:i]), i + 1, false, true
 		}
 		if c == '\\' {
@@ -367,7 +375,8 @@ func scanJSONBool(b []byte, i int) (bool, int, bool) {
 	return false, 0, false
 }
 
-// skipJSONValueFast skips a JSON value (falling back if malformed).
+// skipJSONValueFast skips a JSON value assuming the caller already validated
+// the document structure with strictJSON / encoding/json.
 func skipJSONValueFast(b []byte, i int) (int, bool) {
 	i = skipJSONWS(b, i)
 	if i >= len(b) {
@@ -509,13 +518,10 @@ func decodeStreamCheckFast(b []byte) (allowed bool, reason string, rev int64, ok
 			}
 			seenTop |= 1
 			v, n, uok := scanJSONUint(b, i)
-			if !uok || v == 0 {
+			if !uok || v == 0 || v > math.MaxInt64 {
 				return false, "", 0, false, true
 			}
 			rev = int64(v)
-			if rev <= 0 {
-				return false, "", 0, false, true
-			}
 			i = n
 		case "results":
 			if seenTop&2 != 0 || i >= len(b) || b[i] != '[' {

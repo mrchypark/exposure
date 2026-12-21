@@ -96,8 +96,10 @@ type businessDraft struct {
 	maxBytes   int
 	sem        chan struct{}
 
-	catMu  sync.RWMutex
-	cached *cachedBusinessCatalog
+	catMu     sync.RWMutex
+	refreshMu sync.Mutex
+	catEpoch  uint64
+	cached    *cachedBusinessCatalog
 }
 
 // Only an isolated literal-loopback test upstream is supported. The draft
@@ -130,6 +132,15 @@ func (d *businessDraft) loadCatalog(ctx context.Context, now time.Time) (*cached
 	if cached != nil && cached.expiresAt.After(now) {
 		return cached, nil
 	}
+	d.refreshMu.Lock()
+	defer d.refreshMu.Unlock()
+	d.catMu.RLock()
+	cached = d.cached
+	epoch := d.catEpoch
+	d.catMu.RUnlock()
+	if cached != nil && cached.expiresAt.After(time.Now().UTC()) {
+		return cached, nil
+	}
 	rawCatalog, err := d.proxy.learner.grpcCatalog(ctx, d.proxy.cfg.ProviderID, d.proxy.cfg.AppAuthKey)
 	if err != nil {
 		return nil, err
@@ -151,7 +162,11 @@ func (d *businessDraft) loadCatalog(ctx context.Context, now time.Time) (*cached
 	}
 	next := &cachedBusinessCatalog{catalog: cat, byMethod: byMethod, expiresAt: exp}
 	d.catMu.Lock()
-	d.cached = next
+	if d.catEpoch == epoch && (d.cached == nil || next.catalog.Generation >= d.cached.catalog.Generation) {
+		d.cached = next
+	} else if d.cached != nil {
+		next = d.cached
+	}
 	d.catMu.Unlock()
 	return next, nil
 }
@@ -160,6 +175,7 @@ func (d *businessDraft) invalidateCatalog(expected *cachedBusinessCatalog) {
 	d.catMu.Lock()
 	if d.cached == expected {
 		d.cached = nil
+		d.catEpoch++
 	}
 	d.catMu.Unlock()
 }
@@ -267,13 +283,14 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) error {
 	}
 	decisionJSON, err := d.proxy.learner.decideGrpc(stream.Context(), wire, auth, org, d.proxy.cfg.AppAuthKey)
 	if err != nil {
-		if code := status.Code(err); code == codes.PermissionDenied || code == codes.FailedPrecondition {
+		if status.Code(err) == codes.FailedPrecondition {
 			d.invalidateCatalog(cached)
 		}
 		return mapLearnerGRPCError(err)
 	}
 	expiry, ok := verifyBusinessReceiptTyped(decisionJSON, evidence, selected.ActionID, org, cached.expiresAt, time.Now().UTC())
 	if !ok {
+		d.invalidateCatalog(cached)
 		return status.Error(codes.PermissionDenied, "denied")
 	}
 	upstreamCtx, stop := context.WithDeadline(metadata.NewOutgoingContext(stream.Context(), metadata.MD{}), expiry)

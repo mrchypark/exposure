@@ -665,7 +665,11 @@ func readJSONBody(r *http.Request, policy requestPolicy, max int64) ([]byte, err
 	if policy.Body != "json" || policy.MaxBytes > uint64(max) {
 		return nil, errors.New("body policy")
 	}
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	ctVals := r.Header.Values("Content-Type")
+	if len(ctVals) != 1 {
+		return nil, errors.New("JSON content type required")
+	}
+	mediaType, _, err := mime.ParseMediaType(ctVals[0])
 	if err != nil || mediaType != "application/json" {
 		return nil, errors.New("JSON content type required")
 	}
@@ -986,7 +990,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		ResponseLength           uint64          `json:"responseLength,omitempty"`
 		ResponseReferencesDigest string          `json:"responseReferencesDigest,omitempty"`
 	}
-	if strictJSON(out, &d) != nil {
+	if rejectDuplicateJSONKeys(out) != nil || strictJSON(out, &d) != nil {
 		return decisionError{502, "dependency_unavailable"}
 	}
 	if aliased, fallback := hasCaseAliasedPolicyKey(out); aliased {
@@ -1311,7 +1315,7 @@ func (l *authnLimiter) allow(remote, capabilityID string, now time.Time) (int, b
 	peer := hex.EncodeToString(mac.Sum(nil)[:8])
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.peers) >= maxAuthnPeers || now.Sub(l.lastPrune) >= time.Minute {
+	if now.Sub(l.lastPrune) >= time.Minute || (len(l.peers) >= maxAuthnPeers && now.Sub(l.lastPrune) >= time.Second) {
 		l.pruneStale(now)
 		l.lastPrune = now
 	}
@@ -1451,7 +1455,7 @@ func userBearerIdentity(r *http.Request, cfg config.ProxyConfig, allowOrgless bo
 			return "", "", "", "", errors.New("invalid user profile")
 		}
 		for key := range fields {
-			for _, name := range []string{"aud", "azp", "iss"} {
+			for _, name := range []string{"aud", "azp", "iss", "sub"} {
 				if strings.EqualFold(key, name) && key != name {
 					return "", "", "", "", errors.New("invalid profile claim spelling")
 				}

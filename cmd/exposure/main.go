@@ -72,7 +72,10 @@ func runCapabilityProxy(cfg config.Config) error {
 		}
 	}
 	refresh()
+	var refreshWG sync.WaitGroup
+	refreshWG.Add(1)
 	go func() {
+		defer refreshWG.Done()
 		ticker := time.NewTicker(minDuration(cfg.DependencyTimeout, time.Second*30))
 		defer ticker.Stop()
 		for {
@@ -127,16 +130,11 @@ func runCapabilityProxy(cfg config.Config) error {
 	go func() { defer wg.Done(); dataErr = data.Shutdown(shutdown) }()
 	go func() { defer wg.Done(); adminErr = admin.Shutdown(shutdown) }()
 	wg.Wait()
-	if dataErr != nil {
-		return dataErr
+	refreshWG.Wait()
+	if err != nil && errors.Is(err, http.ErrServerClosed) {
+		err = nil
 	}
-	if adminErr != nil {
-		return adminErr
-	}
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return errors.Join(dataErr, adminErr, err)
 }
 
 func proxyAdmin(p *capability.Proxy, business *capability.BusinessServer, stream *capability.StreamServer) http.Handler {

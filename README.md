@@ -244,7 +244,7 @@ docker build --check .
 
 The HTTP capability proxy can opt into a native gRPC learner connection with
 `EXPOSURE_GRANT_GRPC_TARGET=host:port`. With no target the existing HTTP
-learner remains unchanged. The simple-read mode cannot use this setting.
+learner remains unchanged.
 Plaintext is allowed only for literal loopback addresses. Other addresses
 require both `EXPOSURE_GRANT_GRPC_CA_FILE` and
 `EXPOSURE_GRANT_GRPC_SERVER_NAME`; TLS certificate verification remains on.
