@@ -233,6 +233,9 @@ func (p *Proxy) Refresh(ctx context.Context) error {
 	return p.acceptCatalog(b)
 }
 func (p *Proxy) acceptCatalog(b []byte) error {
+	if err := rejectDuplicateJSONKeys(b); err != nil {
+		return err
+	}
 	var c catalog
 	if err := strictJSON(b, &c); err != nil {
 		return err
@@ -1342,18 +1345,18 @@ func retryAfter(global, peer tokenBucket, globalEvery, peerEvery time.Duration) 
 	return seconds
 }
 func hasCredential(r *http.Request) bool {
-	return r.Header.Get("Authorization") != "" || r.Header.Get("Proxy-Authorization") != "" || r.URL.Query().Get("access_token") != "" || r.Header.Get("Cookie") != ""
+	return len(r.Header.Values("Authorization")) > 0 || len(r.Header.Values("Proxy-Authorization")) > 0 || r.URL.Query().Has("access_token") || len(r.Header.Values("Cookie")) > 0
 }
 
 // extractBearerAndOrg enforces the standard Bearer credential and optional
 // organization header contract without parsing IdP-specific JWT claims.
 // Grant validates the token and returns the authoritative identity bindings.
 func extractBearerAndOrg(r *http.Request, allowOrgless bool) (string, string, error) {
-	if len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Cookie") != "" || r.URL.Query().Get("access_token") != "" || connectionNominates(r.Header, "Authorization") {
+	if len(r.Header.Values("Authorization")) != 1 || len(r.Header.Values("Proxy-Authorization")) > 0 || len(r.Header.Values("Cookie")) > 0 || r.URL.Query().Has("access_token") || connectionNominates(r.Header, "Authorization") {
 		return "", "", errors.New("auth")
 	}
 	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") || strings.Count(auth, " ") != 1 || len(auth) <= len("Bearer ") {
+	if validateBearerValue(auth) != nil {
 		return "", "", errors.New("auth")
 	}
 	org := r.Header.Get("X-Organization-ID")

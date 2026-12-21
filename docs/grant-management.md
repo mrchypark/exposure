@@ -64,13 +64,10 @@ The full catalog fixture is validated by table-driven tests in
 - PDP denial returns 403 with zero upstream calls.
 - Unknown paths return 404.
 - All required PDP request binding fields are echoed.
-- Rauthy uses JWT `sub` and `client_id` as untrusted hints. Goauthy mode accepts
-  only compact JWT-shaped credentials and sends the canonical subject hint
-  `goauthy:<EXPOSURE_GOAUTHY_ISSUER>/<JWT sub>` (for example,
-  `goauthy:https://auth.example.com/user-1`) with the configured
-  `EXPOSURE_GOAUTHY_APPLICATION_ID` as the capability audience. The JWT `sub`
-  remains untrusted evidence; JWT `aud`, `azp`, issuer, and signature are not
-  local authorization evidence. Grant validates the bearer online.
+- Exposure forwards standard `Authorization: Bearer <token>` credentials and
+  `providerCredentialDigest` directly to Grant without parsing IdP-specific JWT
+  claims locally. Grant validates the bearer online and returns the
+  authoritative `providerSubject`, `providerAudience`, and `principalDigest`.
 - The fixture permits responses up to 4 MiB.
 - Organization IDs are validated as ASCII tokens (alphanumeric, `.`, `-`, `_`, `:`; max 256 bytes).
 - GET routes accept an optional `consistency=strong` query parameter.

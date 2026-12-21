@@ -15,7 +15,8 @@ Protected requests use `authorized` capabilities and a fresh bound Grant
 decision. `forward-user` sends the same bearer to the fixed upstream;
 `service-token` substitutes the server-owned upstream credential. A service-token
 instance rejects active public-authn capabilities; use a separate auth instance.
-Credential modes select identity-hint parsing, not routing or local trust.
+Exposure forwards the Bearer credential to Grant for validation without parsing
+IdP-specific claims.
 
 The digest-bound `organizationContext` capability field defaults to `required`;
 an explicit `optional` permits authenticated orgless requests for any provider,

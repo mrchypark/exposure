@@ -190,10 +190,28 @@ func validateMethodDescriptor(raw []byte, expectedDigest, fullMethod string, wan
 	return nil
 }
 
+// validateBearerValue requires "Bearer <token>" where token is nonempty
+// printable non-space ASCII (0x21..0x7e), rejecting HTAB and control bytes.
+func validateBearerValue(raw string) error {
+	if !strings.HasPrefix(raw, "Bearer ") {
+		return errors.New("auth")
+	}
+	token := raw[len("Bearer "):]
+	if len(token) == 0 {
+		return errors.New("auth")
+	}
+	for i := 0; i < len(token); i++ {
+		if token[i] <= 0x20 || token[i] >= 0x7f {
+			return errors.New("auth")
+		}
+	}
+	return nil
+}
+
 // extractBearerHeader validates a single standard Bearer authorization value
 // and nonempty organization without parsing IdP-specific JWT claims.
 func extractBearerHeader(rawAuth, org string) (string, string, error) {
-	if !strings.HasPrefix(rawAuth, "Bearer ") || strings.Count(rawAuth, " ") != 1 || len(rawAuth) <= len("Bearer ") || org == "" {
+	if validateBearerValue(rawAuth) != nil || org == "" {
 		return "", "", errors.New("auth")
 	}
 	return rawAuth, org, nil

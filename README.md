@@ -13,11 +13,11 @@ plumbing; no service-specific data adapter or compiled plant operation exists.
 | `authorized`, `forward-user` | Grant validates the identity and authorizes the bound request; Exposure forwards the user's bearer to the configured upstream. |
 | `authorized`, `service-token` | Grant validates the user's identity and authorizes the bound request; Exposure replaces the upstream Authorization value with its server-owned credential. |
 
-Authentication is not exclusively obtained from Grant. `CredentialMode`
-(`rauthy`, `pocketbase`, `goauthy`) describes how Exposure extracts untrusted
-identity hints for Grant; parsing a JWT is not signature verification. Grant
-remains the authorization authority and validates the supplied identity before
-allowing protected requests.
+Exposure is an IdP-agnostic policy-enforcement point (PEP). It accepts a
+standard `Authorization: Bearer <token>` credential without parsing
+IdP-specific JWT claims, sends the original token and its digest to Grant, and
+proxies the request only after verifying a bound, unexpired allow decision.
+Grant remains the authority for token validation and authorization.
 
 Auth upstreams are ordinary providers. Their `public_authn` routes are explicitly
 registered method/path contracts with bounded query/body/response policies and
@@ -57,7 +57,7 @@ hidden management exception.
 
 ## Capability configuration
 
-### Goauthy user authorization (candidate wire version 2)
+### User authorization (wire version 2)
 
 An explicitly configured Grant user PEP publishes both `authorizationMode:"user"`
 and a positive int64 `pepPolicyRevision` in its catalog envelope. Exposure sends
@@ -66,33 +66,13 @@ These envelope fields do not change catalog or capability digests: they rely on
 the authenticated private Grant transport and decision binding. Never infer the
 mode from a token or retry an executed request with a refreshed policy.
 
-This user integration supports only the existing compact JWT-shaped Goauthy
-tokens. By default, `sub` and exactly one `aud` (a string or one-element string
-array) are untrusted hints. Grant introspection/UserInfo, actual client/audience/scope
-validation, local membership and RBAC remain authoritative. No local signature
-verification, opaque-token support, or client hint is added. User mode does not
-require a Grant managed application. Set `EXPOSURE_CREDENTIAL_MODE=goauthy` and
-`EXPOSURE_GOAUTHY_ISSUER`; `EXPOSURE_GOAUTHY_APPLICATION_ID` may be omitted for a
-user catalog. Application catalogs still require it and retain their original
-audience and admission semantics. Missing mode/revision means legacy application;
-the legacy wire omits all new fields. Explicit policy rollback is a Grant private
-CAS operation with a new revision, never automatic token-based fallback.
-
-For Goauthy user tokens whose JWT audience contains both the OAuth client and
-resource, operations may explicitly set both `EXPOSURE_GOAUTHY_USER_CLIENT_ID`
-and `EXPOSURE_GOAUTHY_USER_RESOURCE_AUDIENCE`. They must be distinct, nonempty
-values; a partial or invalid pair fails startup. This user-only profile requires
-an array containing exactly those two audiences in either order, without
-duplicates or extras, plus exact `azp` equal to the configured client and `iss`
-equal to `EXPOSURE_GOAUTHY_ISSUER`. Missing, aliased or mismatched claims fail
-closed with no fallback to the default profile. The PDP audience hint is the
-configured resource; the original bearer and existing decision digests are
-unchanged. These are local consistency hints, not signature or identity proof:
-Grant independently validates online client/resource/scope evidence and UserInfo.
-Operators must confirm that both configured values match that online contract.
-The pair creates no OAuth client or managed application and does not change
-legacy application audience/admission behavior. Leave both values unset to keep
-the strict-single-audience profile, including existing same-value singleton cases.
+Exposure does not parse JWT claims locally or require provider-specific
+credential-mode environment variables. It forwards the original
+`Authorization: Bearer <token>` credential and `providerCredentialDigest` to
+Grant, which validates the token, membership, and RBAC online and returns the
+authoritative `providerSubject`, `providerAudience`, and `principalDigest`.
+Missing mode/revision means legacy application mode, which omits the v2 fields.
+Explicit policy rollback is a Grant private CAS operation with a new revision.
 
 The CI candidate artifact `exposure-linux-amd64-<source SHA>` contains `exposure`
 and `exposure.sha256`. Run the binary without arguments (container entrypoint
@@ -116,7 +96,7 @@ Set `EXPOSURE_PROXY_ENABLED=true` and supply:
 
 For an isolated loopback-only business unary gRPC proof, set
 `EXPOSURE_BUSINESS_GRPC_FILE` to a startup-only JSON file. This opt-in requires
-the gRPC learner and the explicit Goauthy USER client/resource profile. The
+the gRPC learner. The
 closed JSON object contains `listen`, `upstream`, `catalogDigest`,
 `maxMessageBytes` and `methods`. Each method contains `capability` with the
 exact Grant business capability fields and `descriptor` with the base64-encoded
@@ -134,7 +114,7 @@ timeout; it does not prove upstream service health.
 
 For an isolated server-streaming proof, set `EXPOSURE_STREAM_GRPC_FILE` to a
 startup-only regular JSON file. It is disabled by default and requires proxy
-mode, a gRPC learner, and the explicit Goauthy USER client/resource profile.
+mode, a gRPC learner.
 The closed object requires `scope: "single-object"`, `listen`, `upstream`, `method`, `descriptor`,
 `descriptorDigest`, `organization`, `action`, `resourceType`,
 `resourceSelector`, `selectors`, `fixedSelectors`, `maxWireBytes`, and

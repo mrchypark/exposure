@@ -26,8 +26,7 @@ values/types, duplicate policy keys and case-insensitive aliases of the field
 are rejected rather than treated as absence. Disabled capabilities are validated
 too. No `none` mode, client opt-in or provider/path/action inference exists.
 
-Optional context never disables Bearer authentication, identity-hint checks,
-resource extraction or the full unexpired Grant decision and binding checks.
+Optional context never disables Bearer authentication, resource extraction or the full unexpired Grant decision and binding checks.
 Grant still decides whether the authenticated principal can perform the action
 with the supplied context (or without one). Denial never reaches upstream.
 Absent organization stays absent on the PDP request. When supplied, the same

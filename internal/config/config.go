@@ -179,7 +179,7 @@ func Load() (Config, error) {
 
 func (c ProxyConfig) ValidateUpstreamAuthorization() error {
 	if c.AuthorizationMode == "service-token" {
-		if c.UpstreamToken == "" || strings.ContainsAny(c.UpstreamToken, " \t\r\n") {
+		if c.UpstreamToken == "" || strings.IndexFunc(c.UpstreamToken, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
 			return fmt.Errorf("service-token mode requires a raw provider token")
 		}
 	} else if (c.AuthorizationMode != "" && c.AuthorizationMode != "forward-user") || c.UpstreamToken != "" {
