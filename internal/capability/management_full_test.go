@@ -28,7 +28,6 @@ func echoDecisionMap(t *testing.T, allowed *bool, in map[string]any, resourceID 
 	t.Helper()
 	return func(w http.ResponseWriter, _ *http.Request) {
 		now := time.Now().UTC()
-		credential := in["providerCredential"].(map[string]any)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"allowed": *allowed, "reason": "trusted_application",
 			"providerId": in["providerId"], "pepClientId": in["pepClientId"],
@@ -41,7 +40,7 @@ func echoDecisionMap(t *testing.T, allowed *bool, in map[string]any, resourceID 
 			"forwardedHeaderDigest": in["forwardedHeaderDigest"],
 			"bodyDigest":            in["bodyDigest"], "bodyLength": in["bodyLength"],
 			"providerCredentialDigest": in["providerCredentialDigest"],
-			"providerSubject":          credential["subject"], "providerAudience": credential["audience"],
+			"providerSubject":          "verified-user", "providerAudience": "verified-audience",
 			"requestBinding":  in["requestBinding"],
 			"principalDigest": strings.Repeat("a", 64),
 			"issuedAt":        now.Format(time.RFC3339Nano),
@@ -329,12 +328,8 @@ func TestEchoPDPRequestBindingFields(t *testing.T) {
 			t.Fatalf("missing PDP request field: %s", field)
 		}
 	}
-	cred := gotDecisionBody["providerCredential"].(map[string]any)
-	if cred["subject"] != "user-1" {
-		t.Fatalf("providerSubject=%v want user-1", cred["subject"])
-	}
-	if cred["audience"] != "client-1" {
-		t.Fatalf("providerAudience=%v want client-1", cred["audience"])
+	if _, hasHint := gotDecisionBody["providerCredential"]; hasHint {
+		t.Fatalf("unexpected providerCredential hint in PDP request: %v", gotDecisionBody["providerCredential"])
 	}
 }
 

@@ -41,8 +41,8 @@ func (p *Proxy) NewBusinessServer(path string) (*BusinessServer, error) {
 
 // A reserved test listener avoids racing on an ephemeral port.
 func (p *Proxy) newBusinessServer(path string, reserved net.Listener) (*BusinessServer, error) {
-	if p == nil || p.learner == nil || p.cfg.CredentialMode != "goauthy" || p.cfg.GoauthyUserClientID == "" || p.cfg.GoauthyUserResourceAudience == "" {
-		return nil, errors.New("business gRPC requires learner gRPC and Goauthy USER profile")
+	if p == nil || p.learner == nil {
+		return nil, errors.New("business gRPC requires learner gRPC")
 	}
 	b, err := readImmutableJSONFile(path, grpcPayloadLimit)
 	if err != nil {

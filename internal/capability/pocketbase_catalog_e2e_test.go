@@ -82,11 +82,6 @@ func TestPocketBaseCatalogNativeTransport(t *testing.T) {
 			w.WriteHeader(400)
 			return
 		}
-		credential, ok := in["providerCredential"].(map[string]any)
-		if !ok {
-			w.WriteHeader(400)
-			return
-		}
 		out := map[string]any{}
 		for _, key := range []string{"providerId", "pepClientId", "catalogGeneration", "catalogDigest", "capabilityId", "capabilityVersion", "contractDigest", "resourceType", "resourceId", "method", "canonicalPath", "canonicalQueryDigest", "forwardedHeaderDigest", "bodyDigest", "bodyLength", "providerCredentialDigest", "requestBinding"} {
 			out[key] = in[key]
@@ -97,8 +92,8 @@ func TestPocketBaseCatalogNativeTransport(t *testing.T) {
 		}
 		out["reason"] = "controlled_transport_fixture"
 		out["actionId"] = actions[in["capabilityId"].(string)]
-		out["providerSubject"] = credential["subject"]
-		out["providerAudience"] = credential["audience"]
+		out["providerSubject"] = "verified-user"
+		out["providerAudience"] = "verified-audience"
 		out["principalDigest"] = strings.Repeat("a", 64)
 		now := time.Now().Add(-time.Millisecond)
 		out["issuedAt"] = now.Format(time.RFC3339Nano)

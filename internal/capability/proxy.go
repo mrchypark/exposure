@@ -197,9 +197,6 @@ func New(cfg config.ProxyConfig, grant string, h *http.Client, maxConcurrent int
 	if err := cfg.ValidateUpstreamAuthorization(); err != nil {
 		return nil, err
 	}
-	if err := cfg.ValidateCredentialMode(); err != nil {
-		return nil, err
-	}
 	origin, err := url.Parse(cfg.Origin)
 	if err != nil {
 		return nil, err
@@ -250,10 +247,10 @@ func (p *Proxy) acceptCatalog(b []byte) error {
 }
 func (p *Proxy) validateCatalog(c *catalog) error {
 	if c.AuthorizationMode == "user" {
-		if c.PepPolicyRevision <= 0 || p.cfg.CredentialMode != "goauthy" {
+		if c.PepPolicyRevision <= 0 {
 			return errors.New("unsupported user policy")
 		}
-	} else if c.AuthorizationMode != "" || c.PepPolicyRevision != 0 || p.cfg.CredentialMode == "goauthy" && p.cfg.GoauthyApplicationID == "" {
+	} else if c.AuthorizationMode != "" || c.PepPolicyRevision != 0 {
 		return errors.New("invalid application policy")
 	}
 	if c.SchemaVersion != 1 || c.ProviderID != p.cfg.ProviderID || c.PepClientID != p.cfg.PepClientID || c.CatalogDigest != p.cfg.ExpectedCatalogDigest || !contracts.IsDigest(c.CatalogDigest) {
@@ -849,13 +846,7 @@ func validScalar(format, v string) bool {
 }
 
 func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap capability, query string, headers http.Header, body *preparedBody, resourceID string, evidence map[string]string, upstreamQuery *string, children []batchChild, authorizedUntil *time.Time, proof *responseProof) error {
-	var auth, org, subject, audience string
-	var err error
-	if c.AuthorizationMode == "user" {
-		auth, org, subject, audience, err = userBearerIdentity(r, p.cfg, cap.OrganizationContext == "optional")
-	} else {
-		auth, org, subject, audience, err = bearerIdentityWithOrganization(r, p.cfg, cap.OrganizationContext == "optional")
-	}
+	auth, org, err := extractBearerAndOrg(r, cap.OrganizationContext == "optional")
 	if err != nil {
 		return decisionError{http.StatusUnauthorized, "unauthorized"}
 	}
@@ -867,7 +858,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	headerDigest := shaText(canonicalHeaders(headers))
 	bodyDigest := body.digest()
 	credentialDigest := credentialDigest(auth)
-	wire := map[string]any{"providerId": p.cfg.ProviderID, "pepClientId": p.cfg.PepClientID, "catalogGeneration": c.Generation, "catalogDigest": c.CatalogDigest, "capabilityId": cap.CapabilityID, "capabilityVersion": cap.Version, "contractDigest": cap.ContractDigest, "method": cap.Method, "canonicalPath": r.URL.EscapedPath(), "canonicalQuery": query, "canonicalQueryDigest": queryDigest, "forwardedHeaderDigest": headerDigest, "bodyDigest": bodyDigest, "bodyLength": body.length(), "providerCredentialDigest": credentialDigest, "providerCredential": map[string]string{"subject": subject, "audience": audience}, "resourceEvidence": evidence, "resourceType": cap.Resource.Type, "resourceId": resourceID, "requestBinding": requestBinding}
+	wire := map[string]any{"providerId": p.cfg.ProviderID, "pepClientId": p.cfg.PepClientID, "catalogGeneration": c.Generation, "catalogDigest": c.CatalogDigest, "capabilityId": cap.CapabilityID, "capabilityVersion": cap.Version, "contractDigest": cap.ContractDigest, "method": cap.Method, "canonicalPath": r.URL.EscapedPath(), "canonicalQuery": query, "canonicalQueryDigest": queryDigest, "forwardedHeaderDigest": headerDigest, "bodyDigest": bodyDigest, "bodyLength": body.length(), "providerCredentialDigest": credentialDigest, "resourceEvidence": evidence, "resourceType": cap.Resource.Type, "resourceId": resourceID, "requestBinding": requestBinding}
 	if c.AuthorizationMode == "user" {
 		wire["wireVersion"] = 2
 		wire["pepPolicyRevision"] = c.PepPolicyRevision
@@ -1000,7 +991,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 	if d.ResponseDigest != responseDigest || d.ResponseLength != responseLength || d.ResponseReferencesDigest != refsDigest {
 		return decisionError{502, "dependency_unavailable"}
 	}
-	if d.Reason == "" || d.ActionID != *cap.ActionID || d.ResourceType != cap.Resource.Type || d.ResourceID != resourceID || !contracts.IsPrincipalDigest(d.PrincipalDigest) || d.ProviderID != p.cfg.ProviderID || d.PepClientID != p.cfg.PepClientID || d.CatalogGeneration != c.Generation || d.CatalogDigest != c.CatalogDigest || d.CapabilityID != cap.CapabilityID || d.CapabilityVersion != cap.Version || d.ContractDigest != cap.ContractDigest || d.Method != cap.Method || d.CanonicalPath != r.URL.EscapedPath() || d.CanonicalQueryDigest != queryDigest || d.ForwardedHeaderDigest != headerDigest || d.BodyDigest != bodyDigest || d.BodyLength != body.length() || d.ProviderCredentialDigest != credentialDigest || d.ProviderSubject != subject || d.ProviderAudience != audience || d.RequestBinding != requestBinding {
+	if d.Reason == "" || d.ActionID != *cap.ActionID || d.ResourceType != cap.Resource.Type || d.ResourceID != resourceID || !contracts.IsPrincipalDigest(d.PrincipalDigest) || d.ProviderID != p.cfg.ProviderID || d.PepClientID != p.cfg.PepClientID || d.CatalogGeneration != c.Generation || d.CatalogDigest != c.CatalogDigest || d.CapabilityID != cap.CapabilityID || d.CapabilityVersion != cap.Version || d.ContractDigest != cap.ContractDigest || d.Method != cap.Method || d.CanonicalPath != r.URL.EscapedPath() || d.CanonicalQueryDigest != queryDigest || d.ForwardedHeaderDigest != headerDigest || d.BodyDigest != bodyDigest || d.BodyLength != body.length() || d.ProviderCredentialDigest != credentialDigest || d.ProviderSubject == "" || d.ProviderAudience == "" || d.RequestBinding != requestBinding {
 		return decisionError{502, "dependency_unavailable"}
 	}
 	issued, issuedErr := time.Parse(time.RFC3339, d.IssuedAt)
@@ -1354,157 +1345,22 @@ func hasCredential(r *http.Request) bool {
 	return r.Header.Get("Authorization") != "" || r.Header.Get("Proxy-Authorization") != "" || r.URL.Query().Get("access_token") != "" || r.Header.Get("Cookie") != ""
 }
 
-func bearerIdentity(r *http.Request, cfg config.ProxyConfig) (string, string, string, string, error) {
-	return bearerIdentityWithOrganization(r, cfg, false)
-}
-
-func userBearerIdentity(r *http.Request, cfg config.ProxyConfig, allowOrgless bool) (string, string, string, string, error) {
-	if cfg.CredentialMode != "goauthy" {
-		return "", "", "", "", errors.New("user policy requires Goauthy")
-	}
-	parts := strings.Split(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "), ".")
-	if _, err := goauthyJWTSubject(parts); err != nil {
-		return "", "", "", "", err
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", "", "", "", err
-	}
-	var claims struct {
-		Audience json.RawMessage `json:"aud"`
-	}
-	if err = json.Unmarshal(payload, &claims); err != nil {
-		return "", "", "", "", err
-	}
-	var audience string
-	if cfg.GoauthyUserClientID != "" || cfg.GoauthyUserResourceAudience != "" {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(payload, &fields) != nil || cfg.GoauthyUserClientID == "" || cfg.GoauthyUserResourceAudience == "" || cfg.GoauthyUserClientID == cfg.GoauthyUserResourceAudience {
-			return "", "", "", "", errors.New("invalid user profile")
-		}
-		for key := range fields {
-			for _, name := range []string{"aud", "azp", "iss", "sub"} {
-				if strings.EqualFold(key, name) && key != name {
-					return "", "", "", "", errors.New("invalid profile claim spelling")
-				}
-			}
-		}
-		var issuer, client string
-		if json.Unmarshal(fields["iss"], &issuer) != nil || issuer != cfg.GoauthyIssuer || json.Unmarshal(fields["azp"], &client) != nil || client != cfg.GoauthyUserClientID {
-			return "", "", "", "", errors.New("user profile issuer or client mismatch")
-		}
-		var audiences []string
-		if json.Unmarshal(fields["aud"], &audiences) != nil {
-			return "", "", "", "", errors.New("invalid profile audience")
-		}
-		if len(audiences) != 2 {
-			return "", "", "", "", errors.New("user profile audience count mismatch")
-		}
-		if !((audiences[0] == cfg.GoauthyUserClientID && audiences[1] == cfg.GoauthyUserResourceAudience) || (audiences[1] == cfg.GoauthyUserClientID && audiences[0] == cfg.GoauthyUserResourceAudience)) {
-			return "", "", "", "", errors.New("user profile audience set mismatch")
-		}
-		audience = cfg.GoauthyUserResourceAudience
-	} else if json.Unmarshal(claims.Audience, &audience) != nil {
-		var audiences []string
-		if json.Unmarshal(claims.Audience, &audiences) != nil || len(audiences) != 1 {
-			return "", "", "", "", errors.New("user audience must be singular")
-		}
-		audience = audiences[0]
-	}
-	if audience == "" || strings.TrimSpace(audience) != audience || len(audience) > 512 || !utf8.ValidString(audience) || strings.IndexFunc(audience, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
-		return "", "", "", "", errors.New("invalid user audience")
-	}
-	// This is only an echo hint; Grant compares it with online token evidence.
-	userCfg := cfg
-	userCfg.GoauthyApplicationID = audience
-	return bearerIdentityWithOrganization(r, userCfg, allowOrgless)
-}
-func bearerIdentityWithOrganization(r *http.Request, cfg config.ProxyConfig, allowOrgless bool) (string, string, string, string, error) {
+// extractBearerAndOrg enforces the standard Bearer credential and optional
+// organization header contract without parsing IdP-specific JWT claims.
+// Grant validates the token and returns the authoritative identity bindings.
+func extractBearerAndOrg(r *http.Request, allowOrgless bool) (string, string, error) {
 	if len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("Cookie") != "" || r.URL.Query().Get("access_token") != "" || connectionNominates(r.Header, "Authorization") {
-		return "", "", "", "", errors.New("auth")
+		return "", "", errors.New("auth")
 	}
 	auth := r.Header.Get("Authorization")
-	if !strings.HasPrefix(auth, "Bearer ") || strings.Count(auth, " ") != 1 {
-		return "", "", "", "", errors.New("auth")
+	if !strings.HasPrefix(auth, "Bearer ") || strings.Count(auth, " ") != 1 || len(auth) <= len("Bearer ") {
+		return "", "", errors.New("auth")
 	}
 	org := r.Header.Get("X-Organization-ID")
 	if (org == "" && (!allowOrgless || len(r.Header.Values("X-Organization-ID")) != 0)) || (org != "" && len(r.Header.Values("X-Organization-ID")) != 1) {
-		return "", "", "", "", errors.New("org")
+		return "", "", errors.New("org")
 	}
-	parts := strings.Split(strings.TrimPrefix(auth, "Bearer "), ".")
-	if len(parts) != 3 {
-		return "", "", "", "", errors.New("jwt")
-	}
-	if cfg.CredentialMode == "goauthy" {
-		if cfg.GoauthyApplicationID == "" {
-			return "", "", "", "", errors.New("application audience missing")
-		}
-		subject, err := goauthyJWTSubject(parts)
-		if err != nil {
-			return "", "", "", "", err
-		}
-		return auth, org, "goauthy:" + cfg.GoauthyIssuer + "/" + subject, cfg.GoauthyApplicationID, nil
-	}
-	b, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return "", "", "", "", err
-	}
-	var claims struct {
-		Sub          string `json:"sub"`
-		ClientID     string `json:"client_id"`
-		ID           string `json:"id"`
-		CollectionID string `json:"collectionId"`
-		Type         string `json:"type"`
-	}
-	// These claims are only an echo hint; Grant validates the token and compares
-	// its authenticated identity before deciding.  JWTs routinely include extra
-	// standard claims, so strict request DTO decoding must not be used here.
-	if rejectDuplicateJSONKeys(b) != nil || json.Unmarshal(b, &claims) != nil {
-		return "", "", "", "", errors.New("claims")
-	}
-	if cfg.CredentialMode == "pocketbase" {
-		if !config.PocketBaseID(claims.ID) || claims.CollectionID != cfg.PocketBaseCollectionID || claims.Type != "auth" {
-			return "", "", "", "", errors.New("PocketBase claims")
-		}
-		return auth, org, "pocketbase:" + cfg.PocketBaseIssuer + "/" + claims.CollectionID + "/" + claims.ID, cfg.PocketBaseApplicationID, nil
-	}
-	if claims.Sub == "" || claims.ClientID == "" {
-		return "", "", "", "", errors.New("claims")
-	}
-	return auth, org, claims.Sub, claims.ClientID, nil
-}
-
-func goauthyJWTSubject(parts []string) (string, error) {
-	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return "", errors.New("jwt")
-	}
-	header, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil || rejectDuplicateJSONKeys(header) != nil {
-		return "", errors.New("jwt")
-	}
-	var headerObject map[string]json.RawMessage
-	if json.Unmarshal(header, &headerObject) != nil || headerObject == nil {
-		return "", errors.New("jwt")
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || rejectDuplicateJSONKeys(payload) != nil {
-		return "", errors.New("jwt")
-	}
-	if _, err = base64.RawURLEncoding.DecodeString(parts[2]); err != nil {
-		return "", errors.New("jwt")
-	}
-	var claims struct {
-		Sub string `json:"sub"`
-	}
-	if json.Unmarshal(payload, &claims) != nil || claims.Sub == "" || claims.Sub != strings.TrimSpace(claims.Sub) || len(claims.Sub) > 512 || !utf8.ValidString(claims.Sub) {
-		return "", errors.New("claims")
-	}
-	for _, r := range claims.Sub {
-		if r < 32 || r == 127 {
-			return "", errors.New("claims")
-		}
-	}
-	return claims.Sub, nil
+	return auth, org, nil
 }
 func connectionNominates(h http.Header, name string) bool {
 	for _, v := range h.Values("Connection") {

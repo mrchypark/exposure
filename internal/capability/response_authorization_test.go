@@ -96,7 +96,6 @@ func TestExpandedResponseIsWithheldUntilBoundRecheck(t *testing.T) {
 		} else if nonce.Load() != in["requestBinding"] {
 			t.Error("response check changed original request binding")
 		}
-		cred := in["providerCredential"].(map[string]any)
 		out := map[string]any{}
 		for _, key := range []string{"providerId", "pepClientId", "catalogGeneration", "catalogDigest", "capabilityId", "capabilityVersion", "contractDigest", "resourceType", "resourceId", "method", "canonicalPath", "canonicalQueryDigest", "forwardedHeaderDigest", "bodyDigest", "bodyLength", "providerCredentialDigest", "requestBinding", "responseDigest", "responseLength", "responseReferencesDigest"} {
 			if v, ok := in[key]; ok {
@@ -106,8 +105,8 @@ func TestExpandedResponseIsWithheldUntilBoundRecheck(t *testing.T) {
 		out["allowed"] = !post || mode.Load() != 1
 		out["reason"] = "test"
 		out["actionId"] = "provider.root.read"
-		out["providerSubject"] = cred["subject"]
-		out["providerAudience"] = cred["audience"]
+		out["providerSubject"] = "verified-user"
+		out["providerAudience"] = "verified-audience"
 		out["principalDigest"] = strings.Repeat("a", 64)
 		now := time.Now().Add(-time.Millisecond)
 		out["issuedAt"] = now.Format(time.RFC3339Nano)
@@ -202,7 +201,7 @@ func TestUserExpandedResponsePinsPrincipalAndRevision(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(out)
 			}))
 			defer server.Close()
-			p, err := New(config.ProxyConfig{ProviderID: "provider", PepClientID: "pep", Origin: server.URL, ExpectedCatalogDigest: c.CatalogDigest, AuthorizationMode: "service-token", UpstreamToken: "test-service", CredentialMode: "goauthy", GoauthyIssuer: "https://issuer.example", MaxRequestBytes: 8192, MaxResponseBytes: 8192}, server.URL, server.Client(), 2)
+			p, err := New(config.ProxyConfig{ProviderID: "provider", PepClientID: "pep", Origin: server.URL, ExpectedCatalogDigest: c.CatalogDigest, AuthorizationMode: "service-token", UpstreamToken: "test-service", MaxRequestBytes: 8192, MaxResponseBytes: 8192}, server.URL, server.Client(), 2)
 			if err != nil {
 				t.Fatal(err)
 			}

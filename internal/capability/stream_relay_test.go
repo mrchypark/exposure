@@ -129,7 +129,7 @@ func TestStreamPilotAdmissionAuthorization(t *testing.T) {
 			pdppb.RegisterPolicyDecisionPointServer(pdp, checker)
 			go pdp.Serve(pdpListener)
 			t.Cleanup(func() { pdp.Stop(); pdpListener.Close() })
-			p := &Proxy{cfg: config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://issuer.example", GoauthyUserClientID: "client", GoauthyUserResourceAudience: "audience", ProviderID: "provider", AppAuthKey: "test"}}
+			p := &Proxy{cfg: config.ProxyConfig{ProviderID: "provider", AppAuthKey: "test"}}
 			if err := p.ConfigureGRPCLearner(pdpListener.Addr().String(), "", "", 2*time.Second); err != nil {
 				t.Fatal(err)
 			}

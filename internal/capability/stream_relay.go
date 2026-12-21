@@ -45,7 +45,6 @@ type streamPilot struct {
 func newStreamPilot(p *Proxy, target, method string, descriptor []byte, digest, provider, org, action, resource, resourceKey string, selectors []string, fixed map[string]string, limit, maxFrames int) (*streamPilot, error) {
 	if !loopbackAddress(target, false) ||
 		p == nil || p.learner == nil || p.learner.timeout <= 0 || provider == "" || provider != p.cfg.ProviderID || p.cfg.AppAuthKey == "" ||
-		p.cfg.CredentialMode != "goauthy" || p.cfg.GoauthyUserClientID == "" || p.cfg.GoauthyUserResourceAudience == "" ||
 		org == "" || action == "" || resource == "" ||
 		limit <= 0 || limit > streamResponseWireMax || maxFrames <= 0 || maxFrames > streamMaxFrames || len(selectors) == 0 || len(selectors) > 8 || len(fixed) == 0 {
 		return nil, errors.New("invalid isolated stream configuration")
@@ -159,7 +158,7 @@ func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
 		}
 		out.Set(key, values[0])
 	}
-	auth, org, _, _, err := extractGoauthyUserBearer(md.Get("authorization")[0], s.org, s.proxy.cfg)
+	auth, org, err := extractBearerHeader(md.Get("authorization")[0], s.org)
 	if err != nil || org != s.org {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}

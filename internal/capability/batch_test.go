@@ -142,7 +142,6 @@ func TestBatchDecisionBindingAndExpiryBeforeDispatch(t *testing.T) {
 			t.Error("decision input")
 			return
 		}
-		credential := in["providerCredential"].(map[string]any)
 		out := map[string]any{}
 		for _, key := range []string{"providerId", "pepClientId", "catalogGeneration", "catalogDigest", "capabilityId", "capabilityVersion", "contractDigest", "resourceType", "resourceId", "method", "canonicalPath", "canonicalQueryDigest", "forwardedHeaderDigest", "bodyDigest", "bodyLength", "providerCredentialDigest", "requestBinding", "batchDigest"} {
 			out[key] = in[key]
@@ -150,8 +149,8 @@ func TestBatchDecisionBindingAndExpiryBeforeDispatch(t *testing.T) {
 		out["allowed"] = true
 		out["reason"] = "test"
 		out["actionId"] = "provider.write"
-		out["providerSubject"] = credential["subject"]
-		out["providerAudience"] = credential["audience"]
+		out["providerSubject"] = "verified-user"
+		out["providerAudience"] = "verified-audience"
 		out["principalDigest"] = strings.Repeat("a", 64)
 		now := time.Now().Add(-time.Millisecond)
 		out["issuedAt"] = now.Format(time.RFC3339Nano)

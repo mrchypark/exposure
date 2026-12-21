@@ -42,7 +42,7 @@ func TestBusinessGRPCRequiresExplicitProfile(t *testing.T) {
 	}{
 		{"off", "", "", "rauthy", "", "", true},
 		{"no learner", "fixture", "", "goauthy", "client", "resource", false},
-		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", false},
+		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", true},
 		{"configured", "fixture", "127.0.0.1:8081", "goauthy", "client", "resource", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -74,7 +74,7 @@ func TestStreamGRPCRequiresExplicitProfile(t *testing.T) {
 	}{
 		{"off", "", "", "rauthy", "", "", true},
 		{"no learner", "fixture", "", "goauthy", "client", "resource", false},
-		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", false},
+		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", true},
 		{"configured", "fixture", "127.0.0.1:8081", "goauthy", "client", "resource", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

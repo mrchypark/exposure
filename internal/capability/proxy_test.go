@@ -43,10 +43,9 @@ func TestAuthorizedProxyUsesOneUpstreamCallAndAcceptsJWTExtraClaims(t *testing.T
 			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 				t.Fatal(err)
 			}
-			credential := in["providerCredential"].(map[string]any)
 			decisionCanonicalQuery, _ = in["canonicalQuery"].(string)
 			now := time.Now().UTC()
-			out := map[string]any{"allowed": allowed, "reason": "trusted_application", "providerId": in["providerId"], "pepClientId": in["pepClientId"], "catalogGeneration": in["catalogGeneration"], "catalogDigest": in["catalogDigest"], "capabilityId": in["capabilityId"], "capabilityVersion": in["capabilityVersion"], "contractDigest": in["contractDigest"], "actionId": "provider.item.read", "resourceType": "item", "resourceId": "abc", "method": "GET", "canonicalPath": "/items/abc", "canonicalQueryDigest": in["canonicalQueryDigest"], "forwardedHeaderDigest": in["forwardedHeaderDigest"], "bodyDigest": in["bodyDigest"], "bodyLength": in["bodyLength"], "providerCredentialDigest": in["providerCredentialDigest"], "providerSubject": credential["subject"], "providerAudience": credential["audience"], "requestBinding": in["requestBinding"], "principalDigest": strings.Repeat("a", 64), "issuedAt": now.Format(time.RFC3339Nano), "expiresAt": now.Add(5 * time.Second).Format(time.RFC3339Nano)}
+			out := map[string]any{"allowed": allowed, "reason": "trusted_application", "providerId": in["providerId"], "pepClientId": in["pepClientId"], "catalogGeneration": in["catalogGeneration"], "catalogDigest": in["catalogDigest"], "capabilityId": in["capabilityId"], "capabilityVersion": in["capabilityVersion"], "contractDigest": in["contractDigest"], "actionId": "provider.item.read", "resourceType": "item", "resourceId": "abc", "method": "GET", "canonicalPath": "/items/abc", "canonicalQueryDigest": in["canonicalQueryDigest"], "forwardedHeaderDigest": in["forwardedHeaderDigest"], "bodyDigest": in["bodyDigest"], "bodyLength": in["bodyLength"], "providerCredentialDigest": in["providerCredentialDigest"], "providerSubject": "verified-user", "providerAudience": "verified-audience", "requestBinding": in["requestBinding"], "principalDigest": strings.Repeat("a", 64), "issuedAt": now.Format(time.RFC3339Nano), "expiresAt": now.Add(5 * time.Second).Format(time.RFC3339Nano)}
 			if decisionMode == "tamper" {
 				out["canonicalPath"] = "/items/other"
 			}
