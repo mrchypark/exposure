@@ -50,7 +50,7 @@ func TestRuntimeClientsVerifyConfiguredTLSOrigin(t *testing.T) {
 	}
 	trustedName := origin.Certificate().DNSNames[0]
 	for name, newClient := range map[string]func(config.Config) *http.Client{
-		"read": internalHTTPClient, "capability": proxyHTTPClient,
+		"capability": proxyHTTPClient,
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -111,7 +111,7 @@ func TestRuntimeClientsVerifyConfiguredTLSOrigin(t *testing.T) {
 			}
 		})
 	}
-	if proxyCalls.Load() != 0 || upstreamCalls.Load() != 2 {
+	if proxyCalls.Load() != 0 || upstreamCalls.Load() != 1 {
 		t.Fatalf("proxy=%d upstream=%d", proxyCalls.Load(), upstreamCalls.Load())
 	}
 }

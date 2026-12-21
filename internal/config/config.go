@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/mrchypark/exposure/internal/contracts"
 )
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -175,7 +177,7 @@ func Load() (Config, error) {
 		if err := c.Proxy.ValidateCredentialMode(); err != nil {
 			return Config{}, err
 		}
-		if c.Proxy.ProviderID == "" || c.Proxy.PepClientID == "" || c.Proxy.AppAuthKey == "" || c.Proxy.AuthnLimiterKey == "" || !isDigest(c.Proxy.ExpectedCatalogDigest) {
+		if c.Proxy.ProviderID == "" || c.Proxy.PepClientID == "" || c.Proxy.AppAuthKey == "" || c.Proxy.AuthnLimiterKey == "" || !contracts.IsDigest(c.Proxy.ExpectedCatalogDigest) {
 			return Config{}, fmt.Errorf("proxy provider ID, PEP client ID, app auth key, limiter key, and expected catalog digest are required")
 		}
 		if c.Proxy.AuthorizationMode != "forward-user" && c.Proxy.AuthorizationMode != "service-token" {
@@ -319,18 +321,6 @@ func PocketBaseID(v string) bool {
 	}
 	for _, c := range v {
 		if c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') {
-			return false
-		}
-	}
-	return true
-}
-
-func isDigest(v string) bool {
-	if len(v) != 71 || !strings.HasPrefix(v, "sha256:") || v != strings.ToLower(v) {
-		return false
-	}
-	for _, r := range v[7:] {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
 			return false
 		}
 	}

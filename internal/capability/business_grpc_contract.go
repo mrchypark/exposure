@@ -10,15 +10,10 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/mrchypark/exposure/internal/contracts"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 type businessCapability struct {
@@ -203,46 +198,6 @@ func parseBusinessCatalog(raw []byte, provider, pep, pin string, now time.Time) 
 	return &c, nil
 }
 
-func exactKeys(fields map[string]json.RawMessage, keys ...string) bool {
-	if len(fields) != len(keys) {
-		return false
-	}
-	for _, key := range keys {
-		v, ok := fields[key]
-		if !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-			return false
-		}
-	}
-	return true
-}
-
 func validateBusinessMethod(raw []byte, expectedDigest, fullMethod string) error {
-	if len(raw) == 0 || shaBytes(raw) != expectedDigest {
-		return errors.New("descriptor digest mismatch")
-	}
-	var set descriptorpb.FileDescriptorSet
-	if err := proto.Unmarshal(raw, &set); err != nil {
-		return err
-	}
-	files, err := protodesc.NewFiles(&set)
-	if err != nil {
-		return err
-	}
-	parts := strings.Split(strings.TrimPrefix(fullMethod, "/"), "/")
-	if !strings.HasPrefix(fullMethod, "/") || len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return errors.New("invalid full method")
-	}
-	service, err := files.FindDescriptorByName(protoreflect.FullName(parts[0]))
-	if err != nil {
-		return err
-	}
-	svc, ok := service.(protoreflect.ServiceDescriptor)
-	if !ok {
-		return errors.New("not a service")
-	}
-	method := svc.Methods().ByName(protoreflect.Name(parts[1]))
-	if method == nil || method.IsStreamingClient() || method.IsStreamingServer() {
-		return errors.New("method is not unary")
-	}
-	return nil
+	return validateMethodDescriptor(raw, expectedDigest, fullMethod, false, false)
 }
