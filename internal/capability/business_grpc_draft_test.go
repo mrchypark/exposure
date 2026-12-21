@@ -71,6 +71,7 @@ func (p *businessTestPDP) DecideGrpc(ctx context.Context, in *pdppb.DecisionRequ
 		p.t.Errorf("evidence mismatch: got %v want %v", fields, p.expected)
 	}
 	fields["requestBinding"] = binding
+	fields["providerCredential"] = map[string]any{"subject": "verified-user", "audience": "verified-audience"}
 	now := time.Now().UTC()
 	fields["allowed"] = p.mode != "deny"
 	fields["reason"] = "fixture"
@@ -111,7 +112,7 @@ func TestBusinessDraftUnaryForwarding(t *testing.T) {
 			preimage := append([]byte("grant.http-capability.provider-credential.v1"), make([]byte, 8)...)
 			binary.BigEndian.PutUint64(preimage[len(preimage)-8:], uint64(len(authorization)))
 			credentialHash := sha256.Sum256(append(preimage, []byte(authorization)...))
-			expected := map[string]any{"wireVersion": float64(1), "providerId": "provider", "pepClientId": "pep", "pepPolicyRevision": float64(7), "catalogGeneration": float64(1), "catalogDigest": cat.CatalogDigest, "capabilityId": "cap", "capabilityVersion": float64(1), "contractDigest": cap.ContractDigest, "fullMethod": "/fixture.Service/Get", "descriptorDigest": cap.DescriptorDigest, "rpcKind": "unary", "resourceType": "object", "resourceId": "fixed", "messageDigest": "sha256:fbc601aefa01f8692f1ee4ca767d28f0ee54083d0bbee08bcee1f2bb3b75e3b7", "messageLength": float64(3), "forwardedMetadataDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "providerCredentialDigest": "sha256:" + hex.EncodeToString(credentialHash[:]), "providerCredential": map[string]any{"subject": "goauthy:https://issuer.example/user", "audience": "audience"}}
+			expected := map[string]any{"wireVersion": float64(1), "providerId": "provider", "pepClientId": "pep", "pepPolicyRevision": float64(7), "catalogGeneration": float64(1), "catalogDigest": cat.CatalogDigest, "capabilityId": "cap", "capabilityVersion": float64(1), "contractDigest": cap.ContractDigest, "fullMethod": "/fixture.Service/Get", "descriptorDigest": cap.DescriptorDigest, "rpcKind": "unary", "resourceType": "object", "resourceId": "fixed", "messageDigest": "sha256:fbc601aefa01f8692f1ee4ca767d28f0ee54083d0bbee08bcee1f2bb3b75e3b7", "messageLength": float64(3), "forwardedMetadataDigest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "providerCredentialDigest": "sha256:" + hex.EncodeToString(credentialHash[:])}
 			pdpListener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -121,7 +122,7 @@ func TestBusinessDraftUnaryForwarding(t *testing.T) {
 			pdppb.RegisterPolicyDecisionPointServer(pdp, fixturePDP)
 			go pdp.Serve(pdpListener)
 			t.Cleanup(func() { pdp.Stop(); pdpListener.Close() })
-			p := &Proxy{cfg: config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://issuer.example", GoauthyUserClientID: "client", GoauthyUserResourceAudience: "audience", ProviderID: "provider", PepClientID: "pep", AppAuthKey: "test"}}
+			p := &Proxy{cfg: config.ProxyConfig{ProviderID: "provider", PepClientID: "pep", AppAuthKey: "test"}}
 			if err := p.ConfigureGRPCLearner(pdpListener.Addr().String(), "", "", 2*time.Second); err != nil {
 				t.Fatal(err)
 			}

@@ -3,7 +3,6 @@ package capability
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/mrchypark/exposure/internal/config"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
@@ -192,86 +190,31 @@ func validateMethodDescriptor(raw []byte, expectedDigest, fullMethod string, wan
 	return nil
 }
 
-// extractGoauthyUserBearer extracts untrusted Goauthy USER JWT hints in a single
-// base64 + JSON decode without synthesizing an *http.Request.
-func extractGoauthyUserBearer(rawAuth, org string, cfg config.ProxyConfig) (auth, outOrg, subject, audience string, err error) {
-	if cfg.CredentialMode != "goauthy" {
-		return "", "", "", "", errors.New("user policy requires Goauthy")
+// validateBearerValue requires "Bearer <token>" where token is nonempty
+// printable non-space ASCII (0x21..0x7e), rejecting HTAB and control bytes.
+func validateBearerValue(raw string) error {
+	if !strings.HasPrefix(raw, "Bearer ") {
+		return errors.New("auth")
 	}
-	auth = rawAuth
-	if !strings.HasPrefix(auth, "Bearer ") || strings.Count(auth, " ") != 1 || org == "" {
-		return "", "", "", "", errors.New("auth")
+	token := raw[len("Bearer "):]
+	if len(token) == 0 {
+		return errors.New("auth")
 	}
-	parts := strings.Split(strings.TrimPrefix(auth, "Bearer "), ".")
-	if len(parts) != 3 {
-		return "", "", "", "", errors.New("jwt")
-	}
-	for _, p := range parts {
-		if p == "" {
-			return "", "", "", "", errors.New("jwt")
+	for i := 0; i < len(token); i++ {
+		if token[i] <= 0x20 || token[i] >= 0x7f {
+			return errors.New("auth")
 		}
 	}
-	header, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil || !utf8.Valid(header) || rejectDuplicateJSONKeys(header) != nil {
-		return "", "", "", "", errors.New("jwt")
+	return nil
+}
+
+// extractBearerHeader validates a single standard Bearer authorization value
+// and nonempty organization without parsing IdP-specific JWT claims.
+func extractBearerHeader(rawAuth, org string) (string, string, error) {
+	if validateBearerValue(rawAuth) != nil || org == "" {
+		return "", "", errors.New("auth")
 	}
-	var hdr map[string]any
-	if json.Unmarshal(header, &hdr) != nil || hdr == nil {
-		return "", "", "", "", errors.New("jwt")
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || !utf8.Valid(payload) || rejectDuplicateJSONKeys(payload) != nil {
-		return "", "", "", "", errors.New("jwt")
-	}
-	if _, err := base64.RawURLEncoding.DecodeString(parts[2]); err != nil {
-		return "", "", "", "", errors.New("jwt")
-	}
-	var claims struct {
-		Sub string          `json:"sub"`
-		Iss string          `json:"iss"`
-		Azp string          `json:"azp"`
-		Aud json.RawMessage `json:"aud"`
-	}
-	if json.Unmarshal(payload, &claims) != nil || !validGoauthySubject(claims.Sub) {
-		return "", "", "", "", errors.New("jwt")
-	}
-	if cfg.GoauthyUserClientID != "" || cfg.GoauthyUserResourceAudience != "" {
-		if cfg.GoauthyUserClientID == "" || cfg.GoauthyUserResourceAudience == "" || cfg.GoauthyUserClientID == cfg.GoauthyUserResourceAudience {
-			return "", "", "", "", errors.New("invalid user profile")
-		}
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(payload, &fields) != nil {
-			return "", "", "", "", errors.New("invalid user profile")
-		}
-		for key := range fields {
-			for _, name := range []string{"aud", "azp", "iss", "sub"} {
-				if strings.EqualFold(key, name) && key != name {
-					return "", "", "", "", errors.New("invalid profile claim spelling")
-				}
-			}
-		}
-		if claims.Iss != cfg.GoauthyIssuer || claims.Azp != cfg.GoauthyUserClientID {
-			return "", "", "", "", errors.New("user profile issuer or client mismatch")
-		}
-		var audiences []string
-		if json.Unmarshal(claims.Aud, &audiences) != nil || len(audiences) != 2 {
-			return "", "", "", "", errors.New("user profile audience mismatch")
-		}
-		if !((audiences[0] == cfg.GoauthyUserClientID && audiences[1] == cfg.GoauthyUserResourceAudience) || (audiences[1] == cfg.GoauthyUserClientID && audiences[0] == cfg.GoauthyUserResourceAudience)) {
-			return "", "", "", "", errors.New("user profile audience set mismatch")
-		}
-		audience = cfg.GoauthyUserResourceAudience
-	} else if json.Unmarshal(claims.Aud, &audience) != nil {
-		var audiences []string
-		if json.Unmarshal(claims.Aud, &audiences) != nil || len(audiences) != 1 {
-			return "", "", "", "", errors.New("user audience must be singular")
-		}
-		audience = audiences[0]
-	}
-	if audience == "" || strings.TrimSpace(audience) != audience || len(audience) > 512 || !utf8.ValidString(audience) || strings.IndexFunc(audience, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
-		return "", "", "", "", errors.New("invalid user audience")
-	}
-	return auth, org, "goauthy:" + cfg.GoauthyIssuer + "/" + claims.Sub, audience, nil
+	return rawAuth, org, nil
 }
 
 func mapLearnerGRPCError(err error) error {
@@ -291,10 +234,6 @@ func mapLearnerGRPCError(err error) error {
 	default:
 		return status.Error(codes.Unavailable, "unavailable")
 	}
-}
-
-func validGoauthySubject(sub string) bool {
-	return sub != "" && strings.TrimSpace(sub) == sub && len(sub) <= 512 && utf8.ValidString(sub) && strings.IndexFunc(sub, func(r rune) bool { return r < 32 || r == 127 }) < 0
 }
 
 // skipJSONWS advances i past RFC 8259 JSON whitespace.

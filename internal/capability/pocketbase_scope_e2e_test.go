@@ -165,7 +165,7 @@ func TestPocketBaseGrantScopedList(t *testing.T) {
 	if code != 200 {
 		t.Fatalf("activate status%d", code)
 	}
-	cfg := config.ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: f.AuthOrigin, PocketBaseCollectionID: f.CollectionID, PocketBaseApplicationID: f.ApplicationID, ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: catalog.CatalogDigest, AppAuthKey: f.GrantAppKey, AuthorizationMode: "service-token", UpstreamToken: f.UpstreamToken, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20}
+	cfg := config.ProxyConfig{ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: catalog.CatalogDigest, AppAuthKey: f.GrantAppKey, AuthorizationMode: "service-token", UpstreamToken: f.UpstreamToken, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20}
 	proxy, e := New(cfg, f.GrantURL, client, 4)
 	if e != nil {
 		t.Fatal(e)

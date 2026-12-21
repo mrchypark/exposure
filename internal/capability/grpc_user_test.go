@@ -2,6 +2,7 @@ package capability
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -103,7 +104,7 @@ func TestGRPCRefreshAndUserDecisionBinding(t *testing.T) {
 				_, _ = w.Write([]byte(`{"visible":true}`))
 			}))
 			defer origin.Close()
-			cfg := config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://issuer.example", ProviderID: cat.ProviderID, PepClientID: cat.PepClientID, AppAuthKey: "fixture-key", Origin: origin.URL, ExpectedCatalogDigest: cat.CatalogDigest, AuthorizationMode: "forward-user", MaxRequestBytes: 1024, MaxResponseBytes: 1024}
+			cfg := config.ProxyConfig{ProviderID: cat.ProviderID, PepClientID: cat.PepClientID, AppAuthKey: "fixture-key", Origin: origin.URL, ExpectedCatalogDigest: cat.CatalogDigest, AuthorizationMode: "forward-user", MaxRequestBytes: 1024, MaxResponseBytes: 1024}
 			p, err := New(cfg, origin.URL, origin.Client(), 1)
 			if err != nil {
 				t.Fatal(err)
@@ -128,4 +129,10 @@ func TestGRPCRefreshAndUserDecisionBinding(t *testing.T) {
 			}
 		})
 	}
+}
+
+func goauthyJWT(t *testing.T, payload string) string {
+	t.Helper()
+	enc := base64.RawURLEncoding.EncodeToString
+	return enc([]byte(`{"alg":"EdDSA","typ":"JWT"}`)) + "." + enc([]byte(payload)) + "." + enc([]byte("signature"))
 }

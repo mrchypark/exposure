@@ -43,9 +43,9 @@ type businessDecisionEvidence struct {
 	MessageDigest            string                 `json:"messageDigest"`
 	MessageLength            int                    `json:"messageLength"`
 	ForwardedMetadataDigest  string                 `json:"forwardedMetadataDigest"`
-	ProviderCredentialDigest string                 `json:"providerCredentialDigest"`
-	ProviderCredential       businessCredentialHint `json:"providerCredential"`
-	RequestBinding           string                 `json:"requestBinding"`
+	ProviderCredentialDigest string                  `json:"providerCredentialDigest"`
+	ProviderCredential       *businessCredentialHint `json:"providerCredential,omitempty"`
+	RequestBinding           string                  `json:"requestBinding"`
 }
 
 type businessDecisionReceipt struct {
@@ -223,8 +223,7 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) error {
 	if len(authVals) != 1 || len(orgVals) != 1 {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
-	// Identity claims are hints; the learner independently verifies the bearer.
-	auth, org, subject, audience, err := extractGoauthyUserBearer(authVals[0], orgVals[0], d.proxy.cfg)
+	auth, org, err := extractBearerHeader(authVals[0], orgVals[0])
 	if err != nil {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
@@ -274,7 +273,6 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) error {
 		MessageLength:            len(body),
 		ForwardedMetadataDigest:  shaBytes(nil),
 		ProviderCredentialDigest: credentialDigest(auth),
-		ProviderCredential:       businessCredentialHint{Subject: subject, Audience: audience},
 		RequestBinding:           binding,
 	}
 	wire, err := json.Marshal(evidence)
@@ -355,7 +353,7 @@ func verifyBusinessReceiptTyped(raw []byte, ev businessDecisionEvidence, action,
 		*r.RPCKind != ev.RPCKind || *r.ResourceType != ev.ResourceType || *r.ResourceID != ev.ResourceID ||
 		*r.MessageDigest != ev.MessageDigest || *r.MessageLength != ev.MessageLength ||
 		*r.ForwardedMetadataDigest != ev.ForwardedMetadataDigest || *r.ProviderCredentialDigest != ev.ProviderCredentialDigest ||
-		*r.ProviderCredential != ev.ProviderCredential || *r.RequestBinding != ev.RequestBinding {
+		r.ProviderCredential.Subject == "" || r.ProviderCredential.Audience == "" || *r.RequestBinding != ev.RequestBinding {
 		return time.Time{}, false
 	}
 	if !*r.Allowed || *r.Reason == "" || *r.ActionID != action || *r.OrganizationID != org || !contracts.IsPrincipalDigest(*r.PrincipalDigest) {
@@ -537,7 +535,7 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 						}
 						return time.Time{}, false, true
 					}
-					if v != ev.ProviderCredential.Subject {
+					if v == "" {
 						return time.Time{}, false, true
 					}
 					i = n
@@ -553,7 +551,7 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 						}
 						return time.Time{}, false, true
 					}
-					if v != ev.ProviderCredential.Audience {
+					if v == "" {
 						return time.Time{}, false, true
 					}
 					i = n

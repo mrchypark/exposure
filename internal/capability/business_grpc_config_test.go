@@ -63,7 +63,7 @@ func TestBusinessServerStartupConfig(t *testing.T) {
 			if e := os.WriteFile(path, b, 0600); e != nil {
 				t.Fatal(e)
 			}
-			p := &Proxy{cfg: config.ProxyConfig{CredentialMode: "goauthy", GoauthyUserClientID: "client", GoauthyUserResourceAudience: "resource"}, learner: &grpcLearner{timeout: time.Second}}
+			p := &Proxy{cfg: config.ProxyConfig{}, learner: &grpcLearner{timeout: time.Second}}
 			server, e := p.newBusinessServer(path, reserved)
 			if (e == nil) != tc.want {
 				t.Fatalf("NewBusinessServer: %v", e)
@@ -141,7 +141,7 @@ func TestBusinessServerRejectsMissingProfileAndLargeFile(t *testing.T) {
 	if _, err := (&Proxy{}).NewBusinessServer(path); err == nil {
 		t.Fatal("missing learner accepted")
 	}
-	p := &Proxy{cfg: config.ProxyConfig{CredentialMode: "goauthy", GoauthyUserClientID: "client", GoauthyUserResourceAudience: "resource"}, learner: &grpcLearner{timeout: time.Second}}
+	p := &Proxy{cfg: config.ProxyConfig{}, learner: &grpcLearner{timeout: time.Second}}
 	if _, err := p.NewBusinessServer(path); err == nil {
 		t.Fatal("oversized file accepted")
 	}

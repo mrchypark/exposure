@@ -91,7 +91,7 @@ func TestPocketBaseLocalEndToEnd(t *testing.T) {
 	allow := login(f.AllowIdentity, f.AllowPassword, true)
 	deny := login(f.DenyIdentity, f.DenyPassword, true)
 	login(f.AllowIdentity, "incorrect-local-fixture-password", false)
-	cfg := config.ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: f.AuthOrigin, PocketBaseCollectionID: f.CollectionID, PocketBaseApplicationID: f.ApplicationID, ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: f.CatalogDigest, AppAuthKey: f.GrantAppKey, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20, AuthnLimiterKey: "local-fixture-only", PublicAuthnGlobalCapacity: 10, PublicAuthnPeerCapacity: 10, PublicAuthnGlobalRefill: time.Second, PublicAuthnPeerRefill: time.Second}
+	cfg := config.ProxyConfig{ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: f.CatalogDigest, AppAuthKey: f.GrantAppKey, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20, AuthnLimiterKey: "local-fixture-only", PublicAuthnGlobalCapacity: 10, PublicAuthnPeerCapacity: 10, PublicAuthnGlobalRefill: time.Second, PublicAuthnPeerRefill: time.Second}
 	cfg.AuthorizationMode = "service-token"
 	cfg.UpstreamToken = f.UpstreamToken
 	p, err := New(cfg, f.GrantURL, client, 4)
@@ -150,7 +150,6 @@ func TestPocketBaseLocalEndToEnd(t *testing.T) {
 		management.Origin = f.VoterURL
 		management.ProviderID = "grant-management"
 		management.PepClientID = f.ManagementPEPClientID
-		management.PocketBaseApplicationID = f.ManagementApplicationID
 		management.ExpectedCatalogDigest = f.ManagementCatalogDigest
 		mp, err := New(management, f.ManagementPDPURL, client, 4)
 		if err != nil {

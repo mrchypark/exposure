@@ -3,14 +3,12 @@ package config
 import (
 	"fmt"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/mrchypark/exposure/internal/contracts"
 )
@@ -37,12 +35,6 @@ type ProxyConfig struct {
 	DataAddr, AdminAddr                                                string
 	ProviderID, PepClientID, Origin, ExpectedCatalogDigest, AppAuthKey string
 	AuthnLimiterKey                                                    string
-	CredentialMode, PocketBaseCollectionID                             string
-	PocketBaseIssuer, PocketBaseApplicationID                          string
-	GoauthyIssuer, GoauthyApplicationID                                string
-	GoauthyUserClientID, GoauthyUserResourceAudience                   string
-	TrustedGatewayKey, TrustedSubjectHeader, TrustedAudience           string
-	TrustedClientID                                                    string
 	MaxRequestBytes, MaxResponseBytes                                  int64
 	PublicAuthnGlobalCapacity, PublicAuthnPeerCapacity                 int
 	PublicAuthnGlobalRefill, PublicAuthnPeerRefill                     time.Duration
@@ -85,11 +77,6 @@ func Load() (Config, error) {
 		ProviderID: os.Getenv("EXPOSURE_PROVIDER_ID"), PepClientID: os.Getenv("EXPOSURE_PEP_CLIENT_ID"),
 		Origin: os.Getenv("EXPOSURE_PROVIDER_ORIGIN"), ExpectedCatalogDigest: os.Getenv("EXPOSURE_EXPECTED_CATALOG_DIGEST"),
 		AppAuthKey: os.Getenv("EXPOSURE_GRANT_APP_AUTH_KEY"), AuthnLimiterKey: os.Getenv("EXPOSURE_AUTHN_LIMITER_KEY"),
-		CredentialMode: env("EXPOSURE_CREDENTIAL_MODE", "rauthy"), PocketBaseCollectionID: os.Getenv("EXPOSURE_POCKETBASE_COLLECTION_ID"),
-		PocketBaseIssuer: os.Getenv("EXPOSURE_POCKETBASE_ISSUER"), PocketBaseApplicationID: os.Getenv("EXPOSURE_POCKETBASE_APPLICATION_ID"),
-		GoauthyIssuer: os.Getenv("EXPOSURE_GOAUTHY_ISSUER"), GoauthyApplicationID: os.Getenv("EXPOSURE_GOAUTHY_APPLICATION_ID"),
-		GoauthyUserClientID: os.Getenv("EXPOSURE_GOAUTHY_USER_CLIENT_ID"), GoauthyUserResourceAudience: os.Getenv("EXPOSURE_GOAUTHY_USER_RESOURCE_AUDIENCE"),
-		TrustedGatewayKey: os.Getenv("EXPOSURE_TRUSTED_GATEWAY_KEY"), TrustedSubjectHeader: os.Getenv("EXPOSURE_TRUSTED_SUBJECT_HEADER"), TrustedAudience: os.Getenv("EXPOSURE_TRUSTED_AUDIENCE"), TrustedClientID: os.Getenv("EXPOSURE_TRUSTED_CLIENT_ID"),
 		MaxRequestBytes: int64(c.MaxResponseBytes), MaxResponseBytes: int64(c.MaxResponseBytes),
 		PublicAuthnGlobalCapacity: 64, PublicAuthnPeerCapacity: 8, PublicAuthnGlobalRefill: time.Second, PublicAuthnPeerRefill: time.Second,
 	}
@@ -154,11 +141,11 @@ func Load() (Config, error) {
 			}
 		}
 	}
-	if c.BusinessGRPCFile != "" && (!c.Proxy.Enabled || c.LearnerGRPCTarget == "" || c.Proxy.CredentialMode != "goauthy" || c.Proxy.GoauthyUserClientID == "" || c.Proxy.GoauthyUserResourceAudience == "") {
-		return Config{}, fmt.Errorf("business gRPC requires capability mode, gRPC learner and Goauthy USER profile")
+	if c.BusinessGRPCFile != "" && (!c.Proxy.Enabled || c.LearnerGRPCTarget == "") {
+		return Config{}, fmt.Errorf("business gRPC requires capability mode and gRPC learner")
 	}
-	if c.StreamGRPCFile != "" && (!c.Proxy.Enabled || c.LearnerGRPCTarget == "" || c.Proxy.CredentialMode != "goauthy" || c.Proxy.GoauthyUserClientID == "" || c.Proxy.GoauthyUserResourceAudience == "") {
-		return Config{}, fmt.Errorf("stream gRPC requires capability mode, gRPC learner and Goauthy USER profile")
+	if c.StreamGRPCFile != "" && (!c.Proxy.Enabled || c.LearnerGRPCTarget == "") {
+		return Config{}, fmt.Errorf("stream gRPC requires capability mode and gRPC learner")
 	}
 	if c.DependencyTimeout >= c.WriteTimeout {
 		return Config{}, fmt.Errorf("dependency timeout must be below write timeout")
@@ -172,9 +159,6 @@ func Load() (Config, error) {
 			c.Proxy.UpstreamToken = strings.TrimSpace(string(b))
 		}
 		if err := c.Proxy.ValidateUpstreamAuthorization(); err != nil {
-			return Config{}, err
-		}
-		if err := c.Proxy.ValidateCredentialMode(); err != nil {
 			return Config{}, err
 		}
 		if c.Proxy.ProviderID == "" || c.Proxy.PepClientID == "" || c.Proxy.AppAuthKey == "" || c.Proxy.AuthnLimiterKey == "" || !contracts.IsDigest(c.Proxy.ExpectedCatalogDigest) {
@@ -195,136 +179,13 @@ func Load() (Config, error) {
 
 func (c ProxyConfig) ValidateUpstreamAuthorization() error {
 	if c.AuthorizationMode == "service-token" {
-		if c.UpstreamToken == "" || strings.ContainsAny(c.UpstreamToken, " \t\r\n") {
+		if c.UpstreamToken == "" || strings.IndexFunc(c.UpstreamToken, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
 			return fmt.Errorf("service-token mode requires a raw provider token")
 		}
 	} else if (c.AuthorizationMode != "" && c.AuthorizationMode != "forward-user") || c.UpstreamToken != "" {
 		return fmt.Errorf("invalid provider authorization configuration")
 	}
 	return nil
-}
-
-func (c ProxyConfig) ValidateCredentialMode() error {
-	if c.GoauthyUserClientID != "" || c.GoauthyUserResourceAudience != "" {
-		if c.CredentialMode != "goauthy" {
-			return fmt.Errorf("Goauthy user profile requires goauthy credential mode")
-		}
-		if c.GoauthyUserClientID == c.GoauthyUserResourceAudience {
-			return fmt.Errorf("Goauthy user profile requires distinct client and resource metadata")
-		}
-		for _, value := range []string{c.GoauthyUserClientID, c.GoauthyUserResourceAudience} {
-			if value == "" || len(value) > 512 || !utf8.ValidString(value) || strings.TrimSpace(value) != value || strings.IndexFunc(value, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
-				return fmt.Errorf("Goauthy user profile requires valid client and resource metadata")
-			}
-		}
-	}
-	switch c.CredentialMode {
-	case "", "rauthy":
-		if c.PocketBaseCollectionID != "" || c.PocketBaseIssuer != "" || c.PocketBaseApplicationID != "" || c.GoauthyIssuer != "" || c.GoauthyApplicationID != "" || c.TrustedGatewayKey != "" || c.TrustedSubjectHeader != "" || c.TrustedAudience != "" || c.TrustedClientID != "" {
-			return fmt.Errorf("credential mode has provider-specific configuration")
-		}
-	case "pocketbase":
-		if c.GoauthyIssuer != "" || c.GoauthyApplicationID != "" || c.TrustedGatewayKey != "" || c.TrustedSubjectHeader != "" || c.TrustedAudience != "" || c.TrustedClientID != "" {
-			return fmt.Errorf("Goauthy or trusted configuration requires matching credential mode")
-		}
-		if !PocketBaseID(c.PocketBaseCollectionID) || c.PocketBaseApplicationID == "" || strings.ContainsAny(c.PocketBaseApplicationID, " \t\r\n") {
-			return fmt.Errorf("pocketbase credential mode requires fixed collection and application IDs")
-		}
-		u, err := url.Parse(c.PocketBaseIssuer)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Host != strings.ToLower(u.Host) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || strings.HasSuffix(u.Host, ":") || (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
-			return fmt.Errorf("pocketbase issuer must be a canonical origin without a path or default port")
-		}
-	case "goauthy":
-		if c.PocketBaseCollectionID != "" || c.PocketBaseIssuer != "" || c.PocketBaseApplicationID != "" || c.TrustedGatewayKey != "" || c.TrustedSubjectHeader != "" || c.TrustedAudience != "" || c.TrustedClientID != "" || strings.ContainsAny(c.GoauthyApplicationID, " \t\r\n") {
-			return fmt.Errorf("invalid goauthy credential configuration")
-		}
-		u, err := url.Parse(c.GoauthyIssuer)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.Host != strings.ToLower(u.Host) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || strings.HasSuffix(u.Host, ":") || u.Port() == "443" {
-			return fmt.Errorf("goauthy issuer must be a canonical HTTPS origin without a path or default port")
-		}
-	case "trusted":
-		if c.PocketBaseCollectionID != "" || c.PocketBaseIssuer != "" || c.PocketBaseApplicationID != "" || c.GoauthyIssuer != "" || c.GoauthyApplicationID != "" {
-			return fmt.Errorf("invalid trusted credential configuration")
-		}
-		if !validTrustedToken(c.TrustedGatewayKey) {
-			return fmt.Errorf("trusted credential mode requires a valid gateway key")
-		}
-		if c.TrustedSubjectHeader != "" && !validTrustedSubjectHeader(c.TrustedSubjectHeader) {
-			return fmt.Errorf("trusted credential mode requires a valid subject header")
-		}
-		if c.TrustedAudience != "" && !validTrustedToken(c.TrustedAudience) {
-			return fmt.Errorf("trusted credential mode requires a valid audience")
-		}
-		if c.TrustedClientID != "" && !validTrustedToken(c.TrustedClientID) {
-			return fmt.Errorf("trusted credential mode requires a valid client ID")
-		}
-	default:
-		return fmt.Errorf("unsupported credential mode")
-	}
-	return nil
-}
-
-// TrustedSubjectHeaderName returns the configured subject header for trusted
-// gateway mode, defaulting to X-Operable-Subject.
-func (c ProxyConfig) TrustedSubjectHeaderName() string {
-	if c.TrustedSubjectHeader != "" {
-		return http.CanonicalHeaderKey(c.TrustedSubjectHeader)
-	}
-	return "X-Operable-Subject"
-}
-
-// TrustedAudienceName returns the configured audience identifier for trusted
-// gateway mode, defaulting to "gateway" (matching Grant's default client ID).
-func (c ProxyConfig) TrustedAudienceName() string {
-	if c.TrustedAudience != "" {
-		return c.TrustedAudience
-	}
-	return "gateway"
-}
-
-// TrustedClientIDName returns the configured client ID header value
-// (X-Grant-Client-ID) for trusted gateway mode, falling back to
-// TrustedAudienceName when unset.
-func (c ProxyConfig) TrustedClientIDName() string {
-	if c.TrustedClientID != "" {
-		return c.TrustedClientID
-	}
-	return c.TrustedAudienceName()
-}
-
-func validTrustedToken(v string) bool {
-	if v == "" || len(v) > 512 || !utf8.ValidString(v) || strings.TrimSpace(v) != v {
-		return false
-	}
-	return strings.IndexFunc(v, func(r rune) bool { return r <= 32 || r == 127 }) < 0
-}
-
-func validTrustedSubjectHeader(name string) bool {
-	if name == "" || len(name) > 128 {
-		return false
-	}
-	for _, r := range name {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-') {
-			return false
-		}
-	}
-	switch http.CanonicalHeaderKey(name) {
-	case "Authorization", "Proxy-Authorization", "Cookie", "Host", "Connection", "Content-Length", "Content-Type", "X-Organization-Id", "X-Grant-App-Auth-Key", "X-Grant-Gateway-Key", "X-Correlation-Id":
-		return false
-	}
-	return true
-}
-
-func PocketBaseID(v string) bool {
-	if v == "" {
-		return false
-	}
-	for _, c := range v {
-		if c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') {
-			return false
-		}
-	}
-	return true
 }
 
 func validateFixedOrigin(raw string) error {

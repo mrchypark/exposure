@@ -82,7 +82,7 @@ func TestStreamServerStartupConfig(t *testing.T) {
 			if err := os.WriteFile(path, b, 0600); err != nil {
 				t.Fatal(err)
 			}
-			p := &Proxy{cfg: config.ProxyConfig{CredentialMode: "goauthy", GoauthyUserClientID: "client", GoauthyUserResourceAudience: "resource", ProviderID: "provider", AppAuthKey: "key"}, learner: &grpcLearner{timeout: time.Second}}
+			p := &Proxy{cfg: config.ProxyConfig{ProviderID: "provider", AppAuthKey: "key"}, learner: &grpcLearner{timeout: time.Second}}
 			server, err := p.newStreamServer(path, listener)
 			if (err == nil) != tc.want {
 				t.Fatalf("newStreamServer: %v", err)
@@ -115,7 +115,7 @@ func TestStreamServerRejectsOversizeAndSymlink(t *testing.T) {
 	if err := os.WriteFile(path, bytes.Repeat([]byte("x"), grpcPayloadLimit+1), 0600); err != nil {
 		t.Fatal(err)
 	}
-	p := &Proxy{cfg: config.ProxyConfig{CredentialMode: "goauthy", GoauthyUserClientID: "client", GoauthyUserResourceAudience: "resource", ProviderID: "provider", AppAuthKey: "key"}, learner: &grpcLearner{timeout: time.Second}}
+	p := &Proxy{cfg: config.ProxyConfig{ProviderID: "provider", AppAuthKey: "key"}, learner: &grpcLearner{timeout: time.Second}}
 	if _, err := p.NewStreamServer(path); err == nil {
 		t.Fatal("oversized file accepted")
 	}

@@ -103,7 +103,7 @@ func TestOrganizationContextIsGenericAndDecisionBound(t *testing.T) {
 			case "valid":
 				req.Header.Set("Authorization", "Bearer "+jwtWithExtraClaims(t))
 			case "malformed":
-				req.Header.Set("Authorization", "Bearer invalid")
+				req.Header.Set("Authorization", "Basic invalid")
 			}
 			for _, org := range tc.orgs {
 				req.Header.Add("X-Organization-ID", org)

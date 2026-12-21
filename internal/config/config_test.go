@@ -36,7 +36,7 @@ func TestLoadAcceptsConfiguredOrigins(t *testing.T) {
 				"http://169.254.169.254:8080", "http://policy-engine:1", "https://data-store:65535",
 				"http://grant.default:8080", "http://policy.example.com:8080",
 				"http://grant.a.b.svc.cluster.local:8080", "http://[::1]:8080", "https://[::1]",
-				"http://grant.grant-compos-exposure-v1.svc.cluster.local:8080",
+				"http://grant.example.svc.cluster.local:8080",
 				"http://grant.a.svc.cluster.local:8080", "http://grant." + strings.Repeat("a", 63) + ".svc.cluster.local:8080",
 				"http://api.example:80", "https://api.example:443",
 			} {

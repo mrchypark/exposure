@@ -42,7 +42,7 @@ func TestBusinessGRPCRequiresExplicitProfile(t *testing.T) {
 	}{
 		{"off", "", "", "rauthy", "", "", true},
 		{"no learner", "fixture", "", "goauthy", "client", "resource", false},
-		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", false},
+		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", true},
 		{"configured", "fixture", "127.0.0.1:8081", "goauthy", "client", "resource", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,12 +50,6 @@ func TestBusinessGRPCRequiresExplicitProfile(t *testing.T) {
 			t.Setenv("EXPOSURE_BUSINESS_GRPC_FILE", tc.file)
 			t.Setenv("EXPOSURE_STREAM_GRPC_FILE", "")
 			t.Setenv("EXPOSURE_GRANT_GRPC_TARGET", tc.target)
-			t.Setenv("EXPOSURE_CREDENTIAL_MODE", tc.mode)
-			t.Setenv("EXPOSURE_GOAUTHY_USER_CLIENT_ID", tc.client)
-			t.Setenv("EXPOSURE_GOAUTHY_USER_RESOURCE_AUDIENCE", tc.audience)
-			if tc.mode == "goauthy" {
-				t.Setenv("EXPOSURE_GOAUTHY_ISSUER", "https://issuer.example")
-			}
 			cfg, err := Load()
 			if (err == nil) != tc.want {
 				t.Fatalf("Load()=%v want success=%v", err, tc.want)
@@ -74,7 +68,7 @@ func TestStreamGRPCRequiresExplicitProfile(t *testing.T) {
 	}{
 		{"off", "", "", "rauthy", "", "", true},
 		{"no learner", "fixture", "", "goauthy", "client", "resource", false},
-		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", false},
+		{"no user profile", "fixture", "127.0.0.1:8081", "goauthy", "", "", true},
 		{"configured", "fixture", "127.0.0.1:8081", "goauthy", "client", "resource", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,12 +76,6 @@ func TestStreamGRPCRequiresExplicitProfile(t *testing.T) {
 			t.Setenv("EXPOSURE_STREAM_GRPC_FILE", tc.file)
 			t.Setenv("EXPOSURE_BUSINESS_GRPC_FILE", "")
 			t.Setenv("EXPOSURE_GRANT_GRPC_TARGET", tc.target)
-			t.Setenv("EXPOSURE_CREDENTIAL_MODE", tc.mode)
-			t.Setenv("EXPOSURE_GOAUTHY_USER_CLIENT_ID", tc.client)
-			t.Setenv("EXPOSURE_GOAUTHY_USER_RESOURCE_AUDIENCE", tc.audience)
-			if tc.mode == "goauthy" {
-				t.Setenv("EXPOSURE_GOAUTHY_ISSUER", "https://issuer.example")
-			}
 			cfg, err := Load()
 			if (err == nil) != tc.want {
 				t.Fatalf("Load()=%v want success=%v", err, tc.want)

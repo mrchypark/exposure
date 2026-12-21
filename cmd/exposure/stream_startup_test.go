@@ -153,7 +153,7 @@ func TestStreamAppStartupAndShutdown(t *testing.T) {
 			var output bytes.Buffer
 			cmd.Stdout = &output
 			cmd.Stderr = &output
-			cmd.Env = append(cmd.Env, "EXPOSURE_TEST_STREAM_PROCESS=1", "EXPOSURE_PROXY_ENABLED=true", "EXPOSURE_PROVIDER_AUTHORIZATION_MODE=forward-user", "EXPOSURE_SHUTDOWN_TIMEOUT=2s", "EXPOSURE_DATA_ADDR="+addresses[0], "EXPOSURE_ADMIN_ADDR="+addresses[1], "EXPOSURE_PROVIDER_ID=provider", "EXPOSURE_PEP_CLIENT_ID=pep", "EXPOSURE_PROVIDER_ORIGIN=http://127.0.0.1:12345", "EXPOSURE_EXPECTED_CATALOG_DIGEST="+digest, "EXPOSURE_GRANT_APP_AUTH_KEY=fixture-key", "EXPOSURE_AUTHN_LIMITER_KEY=fixture-limiter", "EXPOSURE_GRANT_GRPC_TARGET="+pdpListener.Addr().String(), "EXPOSURE_CREDENTIAL_MODE=goauthy", "EXPOSURE_GOAUTHY_ISSUER=https://issuer.example", "EXPOSURE_GOAUTHY_USER_CLIENT_ID=client", "EXPOSURE_GOAUTHY_USER_RESOURCE_AUDIENCE=resource", "EXPOSURE_STREAM_GRPC_FILE="+streamPath)
+			cmd.Env = append(cmd.Env, "EXPOSURE_TEST_STREAM_PROCESS=1", "EXPOSURE_PROXY_ENABLED=true", "EXPOSURE_PROVIDER_AUTHORIZATION_MODE=forward-user", "EXPOSURE_SHUTDOWN_TIMEOUT=2s", "EXPOSURE_DATA_ADDR="+addresses[0], "EXPOSURE_ADMIN_ADDR="+addresses[1], "EXPOSURE_PROVIDER_ID=provider", "EXPOSURE_PEP_CLIENT_ID=pep", "EXPOSURE_PROVIDER_ORIGIN=http://127.0.0.1:12345", "EXPOSURE_EXPECTED_CATALOG_DIGEST="+digest, "EXPOSURE_GRANT_APP_AUTH_KEY=fixture-key", "EXPOSURE_AUTHN_LIMITER_KEY=fixture-limiter", "EXPOSURE_GRANT_GRPC_TARGET="+pdpListener.Addr().String(), "EXPOSURE_STREAM_GRPC_FILE="+streamPath)
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}

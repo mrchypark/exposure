@@ -33,12 +33,8 @@ func (p *handlerPDP) DecideHttp(_ context.Context, req *pdppb.DecisionRequest) (
 	if err := json.Unmarshal(req.EvidenceJson, &in); err != nil {
 		return nil, status.Error(codes.InvalidArgument, "bad evidence")
 	}
-	cred, ok := in["providerCredential"].(map[string]any)
-	if !ok {
-		return nil, status.Error(codes.InvalidArgument, "missing credential")
-	}
 	now := time.Now().UTC()
-	out := map[string]any{"allowed": p.mode != "deny", "reason": "test", "actionId": "provider.item.read", "principalDigest": strings.Repeat("a", 64), "providerSubject": cred["subject"], "providerAudience": cred["audience"], "issuedAt": now.Format(time.RFC3339Nano), "expiresAt": now.Add(3 * time.Second).Format(time.RFC3339Nano)}
+	out := map[string]any{"allowed": p.mode != "deny", "reason": "test", "actionId": "provider.item.read", "principalDigest": strings.Repeat("a", 64), "providerSubject": "verified-user", "providerAudience": "verified-audience", "issuedAt": now.Format(time.RFC3339Nano), "expiresAt": now.Add(3 * time.Second).Format(time.RFC3339Nano)}
 	for _, key := range []string{"providerId", "pepClientId", "catalogGeneration", "catalogDigest", "capabilityId", "capabilityVersion", "contractDigest", "resourceType", "resourceId", "method", "canonicalPath", "canonicalQueryDigest", "forwardedHeaderDigest", "bodyDigest", "bodyLength", "providerCredentialDigest", "requestBinding"} {
 		out[key] = in[key]
 	}

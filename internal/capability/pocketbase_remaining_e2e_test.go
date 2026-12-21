@@ -145,7 +145,7 @@ func TestPocketBaseRemainingCollections(t *testing.T) {
 	must("PUT", org+"/roles/remaining-reader/actions", map[string]any{"actionIds": actionIDs})
 	must("POST", f.VoterURL+"/api/v1/admin/providers/"+f.ProviderID+"/http-capability-generations", map[string]any{"schemaVersion": 1, "generation": generated.Generation, "expectedLatestGeneration": previous.Generation, "capabilities": generated.Capabilities, "responseResources": generated.ResponseResources, "catalogDigest": generated.CatalogDigest})
 	must("POST", f.VoterURL+"/api/v1/admin/providers/"+f.ProviderID+"/http-capability-active", map[string]any{"expectedGeneration": previous.Generation, "expectedCatalogDigest": previous.CatalogDigest, "targetGeneration": generated.Generation, "targetCatalogDigest": generated.CatalogDigest})
-	proxy, err := New(config.ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: f.AuthOrigin, PocketBaseCollectionID: f.CollectionID, PocketBaseApplicationID: f.ApplicationID, ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: generated.CatalogDigest, AppAuthKey: f.GrantAppKey, AuthorizationMode: "service-token", UpstreamToken: f.UpstreamToken, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20}, f.GrantURL, client, 4)
+	proxy, err := New(config.ProxyConfig{ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: generated.CatalogDigest, AppAuthKey: f.GrantAppKey, AuthorizationMode: "service-token", UpstreamToken: f.UpstreamToken, MaxRequestBytes: 1 << 20, MaxResponseBytes: 1 << 20}, f.GrantURL, client, 4)
 	if err != nil {
 		t.Fatal(err)
 	}

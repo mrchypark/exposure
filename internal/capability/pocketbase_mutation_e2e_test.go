@@ -150,7 +150,7 @@ func TestPocketBaseMutations(t *testing.T) {
 	must("POST", f.VoterURL+"/api/v1/admin/providers/"+f.ProviderID+"/http-capability-active", map[string]any{"expectedGeneration": previous.Generation, "expectedCatalogDigest": previous.CatalogDigest, "targetGeneration": generated.Generation, "targetCatalogDigest": generated.CatalogDigest})
 	capture := &mutationCaptureTransport{base: tr, origin: f.DataOrigin}
 	proxyClient := &http.Client{Transport: capture, Timeout: 5 * time.Second}
-	proxy, err := New(config.ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: f.AuthOrigin, PocketBaseCollectionID: f.CollectionID, PocketBaseApplicationID: f.ApplicationID, ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: generated.CatalogDigest, AppAuthKey: f.GrantAppKey, AuthorizationMode: "service-token", UpstreamToken: f.UpstreamToken, MaxRequestBytes: 128 << 20, MaxResponseBytes: 128 << 20}, f.GrantURL, proxyClient, 4)
+	proxy, err := New(config.ProxyConfig{ProviderID: f.ProviderID, PepClientID: f.PEPClientID, Origin: f.DataOrigin, ExpectedCatalogDigest: generated.CatalogDigest, AppAuthKey: f.GrantAppKey, AuthorizationMode: "service-token", UpstreamToken: f.UpstreamToken, MaxRequestBytes: 128 << 20, MaxResponseBytes: 128 << 20}, f.GrantURL, proxyClient, 4)
 	if err != nil {
 		t.Fatal(err)
 	}
