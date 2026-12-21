@@ -7,7 +7,7 @@ func TestTrustedCredentialMode(t *testing.T) {
 	if err := valid.ValidateCredentialMode(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if valid.TrustedSubjectHeaderName() != "X-Operable-Subject" {
+	if valid.TrustedSubjectHeaderName() != "X-Trusted-Subject" {
 		t.Fatalf("unexpected default subject header: %q", valid.TrustedSubjectHeaderName())
 	}
 	if valid.TrustedAudienceName() != "gateway" {
@@ -63,7 +63,7 @@ func TestTrustedCredentialMode(t *testing.T) {
 
 	for _, other := range []ProxyConfig{
 		{CredentialMode: "rauthy", TrustedGatewayKey: "gateway-secret"},
-		{CredentialMode: "goauthy", GoauthyIssuer: "https://auth.example", TrustedSubjectHeader: "X-Operable-Subject"},
+		{CredentialMode: "goauthy", GoauthyIssuer: "https://auth.example", TrustedSubjectHeader: "X-Trusted-Subject"},
 		{CredentialMode: "pocketbase", PocketBaseIssuer: "http://127.0.0.1:8090", PocketBaseCollectionID: "_pb_users_auth_", PocketBaseApplicationID: "app", TrustedAudience: "trusted"},
 		{CredentialMode: "rauthy", TrustedClientID: "example-client"},
 	} {
@@ -85,7 +85,7 @@ func TestLoadTrustedCredentialMode(t *testing.T) {
 	t.Setenv("EXPOSURE_AUTHN_LIMITER_KEY", "limiter-key")
 	t.Setenv("EXPOSURE_CREDENTIAL_MODE", "trusted")
 	t.Setenv("EXPOSURE_TRUSTED_GATEWAY_KEY", "gateway-key")
-	t.Setenv("EXPOSURE_TRUSTED_SUBJECT_HEADER", "X-Operable-Subject")
+	t.Setenv("EXPOSURE_TRUSTED_SUBJECT_HEADER", "X-Trusted-Subject")
 	t.Setenv("EXPOSURE_TRUSTED_AUDIENCE", "example-gateway")
 	t.Setenv("EXPOSURE_TRUSTED_CLIENT_ID", "example-client")
 
@@ -93,7 +93,7 @@ func TestLoadTrustedCredentialMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if cfg.Proxy.CredentialMode != "trusted" || cfg.Proxy.TrustedGatewayKey != "gateway-key" || cfg.Proxy.TrustedSubjectHeaderName() != "X-Operable-Subject" || cfg.Proxy.TrustedAudienceName() != "example-gateway" || cfg.Proxy.TrustedClientIDName() != "example-client" {
+	if cfg.Proxy.CredentialMode != "trusted" || cfg.Proxy.TrustedGatewayKey != "gateway-key" || cfg.Proxy.TrustedSubjectHeaderName() != "X-Trusted-Subject" || cfg.Proxy.TrustedAudienceName() != "example-gateway" || cfg.Proxy.TrustedClientIDName() != "example-client" {
 		t.Fatalf("unexpected loaded trusted config: %+v", cfg.Proxy)
 	}
 }

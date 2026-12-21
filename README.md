@@ -116,7 +116,7 @@ Set `EXPOSURE_PROXY_ENABLED=true` and supply:
 - `EXPOSURE_CREDENTIAL_MODE=trusted`: trusted gateway mode for pre-authenticated
   internal callers. Requires `EXPOSURE_TRUSTED_GATEWAY_KEY` (verified against
   `X-Grant-Gateway-Key`) and optionally `EXPOSURE_TRUSTED_SUBJECT_HEADER`
-  (default `X-Operable-Subject`), `EXPOSURE_TRUSTED_AUDIENCE` (default
+  (default `X-Trusted-Subject`), `EXPOSURE_TRUSTED_AUDIENCE` (default
   `gateway`, sent as `providerCredential.audience`), and optional
   `EXPOSURE_TRUSTED_CLIENT_ID` (defaults to `EXPOSURE_TRUSTED_AUDIENCE`, sent as
   `X-Grant-Client-ID`). Exposure forwards `X-Grant-Gateway-Key`,

@@ -57,7 +57,7 @@ func TestTrustedCredentialModeHTTP(t *testing.T) {
 		{
 			name:              "valid trusted forward-user",
 			authMode:          "forward-user",
-			reqHeaders:        map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Operable-Subject": "user-123", "X-Organization-ID": organization},
+			reqHeaders:        map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Trusted-Subject": "user-123", "X-Organization-ID": organization},
 			wantStatus:        http.StatusOK,
 			wantDecideCalls:   1,
 			wantUpstreamCalls: 1,
@@ -66,7 +66,7 @@ func TestTrustedCredentialModeHTTP(t *testing.T) {
 			name:              "valid trusted forward-user with user catalog mode and incoming bearer ignored by decide",
 			authMode:          "forward-user",
 			catalogUserMode:   true,
-			reqHeaders:        map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Operable-Subject": "user-123", "X-Organization-ID": organization, "Authorization": "Bearer upstream-token"},
+			reqHeaders:        map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Trusted-Subject": "user-123", "X-Organization-ID": organization, "Authorization": "Bearer upstream-token"},
 			wantStatus:        http.StatusOK,
 			wantDecideCalls:   1,
 			wantUpstreamCalls: 1,
@@ -75,7 +75,7 @@ func TestTrustedCredentialModeHTTP(t *testing.T) {
 			name:              "valid trusted service-token",
 			authMode:          "service-token",
 			upstreamToken:     "svc-secret",
-			reqHeaders:        map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Operable-Subject": "user-123", "X-Organization-ID": organization},
+			reqHeaders:        map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Trusted-Subject": "user-123", "X-Organization-ID": organization},
 			wantStatus:        http.StatusOK,
 			wantDecideCalls:   1,
 			wantUpstreamCalls: 1,
@@ -83,13 +83,13 @@ func TestTrustedCredentialModeHTTP(t *testing.T) {
 		{
 			name:       "missing gateway key",
 			authMode:   "forward-user",
-			reqHeaders: map[string]string{"X-Operable-Subject": "user-123", "X-Organization-ID": organization},
+			reqHeaders: map[string]string{"X-Trusted-Subject": "user-123", "X-Organization-ID": organization},
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "wrong gateway key",
 			authMode:   "forward-user",
-			reqHeaders: map[string]string{"X-Grant-Gateway-Key": "wrong", "X-Operable-Subject": "user-123", "X-Organization-ID": organization},
+			reqHeaders: map[string]string{"X-Grant-Gateway-Key": "wrong", "X-Trusted-Subject": "user-123", "X-Organization-ID": organization},
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
@@ -101,7 +101,7 @@ func TestTrustedCredentialModeHTTP(t *testing.T) {
 		{
 			name:       "blank subject",
 			authMode:   "forward-user",
-			reqHeaders: map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Operable-Subject": "   ", "X-Organization-ID": organization},
+			reqHeaders: map[string]string{"X-Grant-Gateway-Key": gatewayKey, "X-Trusted-Subject": "   ", "X-Organization-ID": organization},
 			wantStatus: http.StatusUnauthorized,
 		},
 	} {
@@ -204,11 +204,11 @@ func TestTrustedCredentialModeHTTP(t *testing.T) {
 					if r.Header.Get("Authorization") != tc.upstreamToken {
 						t.Errorf("expected service token, got %q", r.Header.Get("Authorization"))
 					}
-					if r.Header.Get("X-Operable-Subject") != "" {
-						t.Errorf("subject header leaked in service-token mode: %q", r.Header.Get("X-Operable-Subject"))
+					if r.Header.Get("X-Trusted-Subject") != "" {
+						t.Errorf("subject header leaked in service-token mode: %q", r.Header.Get("X-Trusted-Subject"))
 					}
-				} else if r.Header.Get("X-Operable-Subject") != "user-123" {
-					t.Errorf("expected X-Operable-Subject=user-123, got %q", r.Header.Get("X-Operable-Subject"))
+				} else if r.Header.Get("X-Trusted-Subject") != "user-123" {
+					t.Errorf("expected X-Trusted-Subject=user-123, got %q", r.Header.Get("X-Trusted-Subject"))
 				}
 				_, _ = w.Write([]byte(`{"ok":true}`))
 			}))
@@ -269,7 +269,7 @@ func TestTrustedCredentialModeGRPCAndPublicAuthnSpoofRejection(t *testing.T) {
 		PathTemplate: "/api/public/login",
 		Resource:     &resource{Type: "session", ID: extractor{Kind: "fixed", Value: "login"}},
 		Query:        queryPolicy{Mode: "none"},
-		Request:      requestPolicy{Body: "none", ForwardHeaders: []string{"X-Operable-Subject"}},
+		Request:      requestPolicy{Body: "none", ForwardHeaders: []string{"X-Trusted-Subject"}},
 		Response:     responsePolicy{MaxBytes: 1024, Redirects: "deny"},
 	}
 	capPublic.ContractDigest = capabilityDigest(capPublic)

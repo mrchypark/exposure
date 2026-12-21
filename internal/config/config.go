@@ -265,12 +265,12 @@ func (c ProxyConfig) ValidateCredentialMode() error {
 }
 
 // TrustedSubjectHeaderName returns the configured subject header for trusted
-// gateway mode, defaulting to X-Operable-Subject.
+// gateway mode, defaulting to X-Trusted-Subject.
 func (c ProxyConfig) TrustedSubjectHeaderName() string {
 	if c.TrustedSubjectHeader != "" {
 		return http.CanonicalHeaderKey(c.TrustedSubjectHeader)
 	}
-	return "X-Operable-Subject"
+	return "X-Trusted-Subject"
 }
 
 // TrustedAudienceName returns the configured audience identifier for trusted
