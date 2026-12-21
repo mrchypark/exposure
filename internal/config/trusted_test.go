@@ -21,7 +21,7 @@ func TestTrustedCredentialMode(t *testing.T) {
 		CredentialMode:       "trusted",
 		TrustedGatewayKey:    "gateway-secret",
 		TrustedSubjectHeader: "x-grant-subject",
-		TrustedAudience:      "operable-gateway",
+		TrustedAudience:      "example-gateway",
 	}
 	if err := custom.ValidateCredentialMode(); err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -29,16 +29,16 @@ func TestTrustedCredentialMode(t *testing.T) {
 	if custom.TrustedSubjectHeaderName() != "X-Grant-Subject" {
 		t.Fatalf("unexpected canonical subject header: %q", custom.TrustedSubjectHeaderName())
 	}
-	if custom.TrustedClientIDName() != "operable-gateway" {
+	if custom.TrustedClientIDName() != "example-gateway" {
 		t.Fatalf("expected TrustedClientIDName to fall back to TrustedAudienceName, got %q", custom.TrustedClientIDName())
 	}
 
 	split := custom
-	split.TrustedClientID = "operable"
+	split.TrustedClientID = "example-client"
 	if err := split.ValidateCredentialMode(); err != nil {
 		t.Fatalf("unexpected error for split client/audience: %v", err)
 	}
-	if split.TrustedAudienceName() != "operable-gateway" || split.TrustedClientIDName() != "operable" {
+	if split.TrustedAudienceName() != "example-gateway" || split.TrustedClientIDName() != "example-client" {
 		t.Fatalf("unexpected split values: audience=%q client=%q", split.TrustedAudienceName(), split.TrustedClientIDName())
 	}
 
@@ -65,7 +65,7 @@ func TestTrustedCredentialMode(t *testing.T) {
 		{CredentialMode: "rauthy", TrustedGatewayKey: "gateway-secret"},
 		{CredentialMode: "goauthy", GoauthyIssuer: "https://auth.example", TrustedSubjectHeader: "X-Operable-Subject"},
 		{CredentialMode: "pocketbase", PocketBaseIssuer: "http://127.0.0.1:8090", PocketBaseCollectionID: "_pb_users_auth_", PocketBaseApplicationID: "app", TrustedAudience: "trusted"},
-		{CredentialMode: "rauthy", TrustedClientID: "operable"},
+		{CredentialMode: "rauthy", TrustedClientID: "example-client"},
 	} {
 		if other.ValidateCredentialMode() == nil {
 			t.Fatalf("expected non-trusted mode with trusted fields to fail: %+v", other)
@@ -86,14 +86,14 @@ func TestLoadTrustedCredentialMode(t *testing.T) {
 	t.Setenv("EXPOSURE_CREDENTIAL_MODE", "trusted")
 	t.Setenv("EXPOSURE_TRUSTED_GATEWAY_KEY", "gateway-key")
 	t.Setenv("EXPOSURE_TRUSTED_SUBJECT_HEADER", "X-Operable-Subject")
-	t.Setenv("EXPOSURE_TRUSTED_AUDIENCE", "operable-gateway")
-	t.Setenv("EXPOSURE_TRUSTED_CLIENT_ID", "operable")
+	t.Setenv("EXPOSURE_TRUSTED_AUDIENCE", "example-gateway")
+	t.Setenv("EXPOSURE_TRUSTED_CLIENT_ID", "example-client")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	if cfg.Proxy.CredentialMode != "trusted" || cfg.Proxy.TrustedGatewayKey != "gateway-key" || cfg.Proxy.TrustedSubjectHeaderName() != "X-Operable-Subject" || cfg.Proxy.TrustedAudienceName() != "operable-gateway" || cfg.Proxy.TrustedClientIDName() != "operable" {
+	if cfg.Proxy.CredentialMode != "trusted" || cfg.Proxy.TrustedGatewayKey != "gateway-key" || cfg.Proxy.TrustedSubjectHeaderName() != "X-Operable-Subject" || cfg.Proxy.TrustedAudienceName() != "example-gateway" || cfg.Proxy.TrustedClientIDName() != "example-client" {
 		t.Fatalf("unexpected loaded trusted config: %+v", cfg.Proxy)
 	}
 }

@@ -67,7 +67,7 @@ The full catalog fixture is validated by table-driven tests in
 - Rauthy uses JWT `sub` and `client_id` as untrusted hints. Goauthy mode accepts
   only compact JWT-shaped credentials and sends the canonical subject hint
   `goauthy:<EXPOSURE_GOAUTHY_ISSUER>/<JWT sub>` (for example,
-  `goauthy:https://gw-auth.dev.conalog.com/user-1`) with the configured
+  `goauthy:https://auth.example.com/user-1`) with the configured
   `EXPOSURE_GOAUTHY_APPLICATION_ID` as the capability audience. The JWT `sub`
   remains untrusted evidence; JWT `aud`, `azp`, issuer, and signature are not
   local authorization evidence. Grant validates the bearer online.

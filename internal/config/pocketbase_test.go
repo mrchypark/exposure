@@ -3,7 +3,7 @@ package config
 import "testing"
 
 func TestPocketBaseCredentialConfig(t *testing.T) {
-	valid := ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: "http://127.0.0.1:8091", PocketBaseCollectionID: "_pb_users_auth_", PocketBaseApplicationID: "app-patch-auth"}
+	valid := ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: "http://127.0.0.1:8091", PocketBaseCollectionID: "_pb_users_auth_", PocketBaseApplicationID: "app-example"}
 	if err := valid.ValidateCredentialMode(); err != nil {
 		t.Fatal(err)
 	}

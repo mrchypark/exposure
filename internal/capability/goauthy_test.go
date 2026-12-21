@@ -18,13 +18,13 @@ func goauthyJWT(t *testing.T, payload string) string {
 }
 
 func TestGoauthyCredentialUsesConfiguredIssuerNamespaceAndPinnedApplicationAudience(t *testing.T) {
-	cfg := config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://gw-auth.dev.conalog.com", GoauthyApplicationID: "ied-data"}
-	token := goauthyJWT(t, `{"iss":"https://attacker.invalid","sub":"user-1","aud":["oauth-resource"],"azp":"grant-ied-management/data","exp":1}`)
+	cfg := config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://auth.example.com", GoauthyApplicationID: "example-data"}
+	token := goauthyJWT(t, `{"iss":"https://attacker.invalid","sub":"user-1","aud":["oauth-resource"],"azp":"grant-example/data","exp":1}`)
 	r := httptest.NewRequest("GET", "/items/one", nil)
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("X-Organization-ID", "org1")
 	auth, org, subject, audience, err := bearerIdentity(r, cfg)
-	if err != nil || auth != "Bearer "+token || org != "org1" || subject != "goauthy:https://gw-auth.dev.conalog.com/user-1" || audience != "ied-data" {
+	if err != nil || auth != "Bearer "+token || org != "org1" || subject != "goauthy:https://auth.example.com/user-1" || audience != "example-data" {
 		t.Fatalf("auth=%q org=%q subject=%q audience=%q err=%v", auth, org, subject, audience, err)
 	}
 }
@@ -37,7 +37,7 @@ func TestGoauthyCredentialNamespacesSameJWTSubjectByConfiguredIssuer(t *testing.
 		r := httptest.NewRequest(http.MethodGet, "/items/one", nil)
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("X-Organization-ID", "org1")
-		_, _, subject, _, err := bearerIdentity(r, config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: issuer, GoauthyApplicationID: "ied-data"})
+		_, _, subject, _, err := bearerIdentity(r, config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: issuer, GoauthyApplicationID: "example-data"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,7 +61,7 @@ func TestGoauthyDecisionRejectsRawSubjectEcho(t *testing.T) {
 			t.Fatal(err)
 		}
 		credential := in["providerCredential"].(map[string]any)
-		if credential["subject"] != "goauthy:https://issuer-a.example/user-1" || credential["audience"] != "ied-data" {
+		if credential["subject"] != "goauthy:https://issuer-a.example/user-1" || credential["audience"] != "example-data" {
 			t.Fatalf("credential=%v", credential)
 		}
 		now := time.Now().UTC()
@@ -78,7 +78,7 @@ func TestGoauthyDecisionRejectsRawSubjectEcho(t *testing.T) {
 	action := "provider.item.read"
 	cap := capability{CapabilityID: "item.read", Version: 1, Enabled: true, AccessMode: "authorized", Method: http.MethodGet, PathTemplate: "/items/{id}", ActionID: &action, Resource: &resource{Type: "item", ID: extractor{Kind: "pathSegment", Name: "id", Format: "asciiToken"}}, Query: queryPolicy{Mode: "none"}, Request: requestPolicy{Body: "none"}, Response: responsePolicy{MaxBytes: 1024, Redirects: "deny"}}
 	cap.ContractDigest = capabilityDigest(cap)
-	p, err := New(config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://issuer-a.example", GoauthyApplicationID: "ied-data", ProviderID: "provider", PepClientID: "pep", Origin: server.URL, MaxRequestBytes: 1024, MaxResponseBytes: 1024, AuthnLimiterKey: "k", PublicAuthnGlobalCapacity: 1, PublicAuthnPeerCapacity: 1, PublicAuthnGlobalRefill: time.Hour, PublicAuthnPeerRefill: time.Hour}, server.URL, server.Client(), 1)
+	p, err := New(config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://issuer-a.example", GoauthyApplicationID: "example-data", ProviderID: "provider", PepClientID: "pep", Origin: server.URL, MaxRequestBytes: 1024, MaxResponseBytes: 1024, AuthnLimiterKey: "k", PublicAuthnGlobalCapacity: 1, PublicAuthnPeerCapacity: 1, PublicAuthnGlobalRefill: time.Hour, PublicAuthnPeerRefill: time.Hour}, server.URL, server.Client(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,13 +94,13 @@ func TestGoauthyDecisionRejectsRawSubjectEcho(t *testing.T) {
 }
 
 func TestGoauthyCredentialRejectsMalformedOrOpaqueTokens(t *testing.T) {
-	cfg := config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://gw-auth.dev.conalog.com", GoauthyApplicationID: "ied-data"}
+	cfg := config.ProxyConfig{CredentialMode: "goauthy", GoauthyIssuer: "https://auth.example.com", GoauthyApplicationID: "example-data"}
 	for _, token := range []string{
 		"opaque-token",
 		"header.payload.signature",
 		goauthyJWT(t, `{`),
 		goauthyJWT(t, `{"sub":"one","sub":"two"}`),
-		goauthyJWT(t, `{"azp":"grant-ied-data"}`),
+		goauthyJWT(t, `{"azp":"grant-example-data"}`),
 	} {
 		r := httptest.NewRequest("GET", "/items/one", nil)
 		r.Header.Set("Authorization", "Bearer "+token)

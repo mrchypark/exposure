@@ -9,7 +9,7 @@ import (
 )
 
 func TestPocketBaseCredentialHintsAreDeploymentScoped(t *testing.T) {
-	cfg := config.ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: "http://127.0.0.1:8091", PocketBaseCollectionID: "auth_users", PocketBaseApplicationID: "app-patch-auth"}
+	cfg := config.ProxyConfig{CredentialMode: "pocketbase", PocketBaseIssuer: "http://127.0.0.1:8091", PocketBaseCollectionID: "auth_users", PocketBaseApplicationID: "app-example"}
 	for _, tc := range []struct {
 		name, claims string
 		valid        bool
@@ -31,7 +31,7 @@ func TestPocketBaseCredentialHintsAreDeploymentScoped(t *testing.T) {
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%v err=%v", tc.valid, err)
 			}
-			if tc.valid && (auth != "Bearer "+token || org != "org1" || subject != "pocketbase:http://127.0.0.1:8091/auth_users/record1" || audience != "app-patch-auth") {
+			if tc.valid && (auth != "Bearer "+token || org != "org1" || subject != "pocketbase:http://127.0.0.1:8091/auth_users/record1" || audience != "app-example") {
 				t.Fatalf("unexpected scoped hints %q %q", subject, audience)
 			}
 		})
