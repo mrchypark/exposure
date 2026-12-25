@@ -85,15 +85,17 @@ type Stats struct {
 type Sink struct {
 	cfg           config.SinkConfig
 	client        *http.Client
+	ownsClient    bool
 	methods       map[string]bool
 	allMethods    bool
 	includeDenies bool
 
-	mu          sync.RWMutex
-	closed      bool
-	shutdownCtx context.Context
-	ch          chan Event
-	done        chan struct{}
+	mu         sync.RWMutex
+	closed     bool
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	ch         chan Event
+	done       chan struct{}
 
 	enqueued atomic.Uint64
 	sent     atomic.Uint64
@@ -116,14 +118,19 @@ func New(cfg config.SinkConfig, client *http.Client) *Sink {
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 64
 	}
+	if cfg.BatchSize > cfg.BufferSize {
+		cfg.BatchSize = cfg.BufferSize
+	}
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = time.Second
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 5 * time.Second
 	}
+	ownsClient := false
 	if client == nil {
 		client = defaultHTTPClient(cfg.Timeout)
+		ownsClient = true
 	}
 	methods := make(map[string]bool, len(cfg.Methods))
 	allMethods := false
@@ -134,12 +141,16 @@ func New(cfg config.SinkConfig, client *http.Client) *Sink {
 		}
 		methods[strings.ToUpper(m)] = true
 	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	s := &Sink{
 		cfg:           cfg,
 		client:        client,
+		ownsClient:    ownsClient,
 		methods:       methods,
 		allMethods:    allMethods,
 		includeDenies: cfg.IncludeDenies,
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 		ch:            make(chan Event, cfg.BufferSize),
 		done:          make(chan struct{}),
 	}
@@ -148,12 +159,17 @@ func New(cfg config.SinkConfig, client *http.Client) *Sink {
 }
 
 func defaultHTTPClient(timeout time.Duration) *http.Client {
+	tlsTimeout := 5 * time.Second
+	if timeout < tlsTimeout {
+		tlsTimeout = timeout
+	}
 	transport := &http.Transport{
 		Proxy: nil,
 		DialContext: (&net.Dialer{
 			Timeout:   3 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
+		TLSHandshakeTimeout:   tlsTimeout,
 		MaxIdleConns:          8,
 		MaxIdleConnsPerHost:   4,
 		IdleConnTimeout:       30 * time.Second,
@@ -169,14 +185,16 @@ func defaultHTTPClient(timeout time.Duration) *http.Client {
 }
 
 // ShouldEmitHTTP reports whether an HTTP request outcome should be emitted.
+// When IncludeDenies is true, authorization denials are emitted regardless of
+// method; otherwise configured methods are still emitted.
 func (s *Sink) ShouldEmitHTTP(method string, isDeny bool) bool {
 	if s == nil {
 		return false
 	}
-	if isDeny {
-		return s.includeDenies
+	if isDeny && s.includeDenies {
+		return true
 	}
-	return s.allMethods || s.methods[method]
+	return s.allMethods || s.methods[strings.ToUpper(method)]
 }
 
 // ShouldEmitGRPC reports whether a gRPC unary request outcome should be emitted.
@@ -191,12 +209,14 @@ func (s *Sink) ShouldEmitGRPC(isDeny bool) bool {
 }
 
 // Emit enqueues an event without blocking. If the buffer is full or the sink
-// is already closed, the event is dropped and counted.
+// is already closed, the event is dropped and counted without doing digest work.
 func (s *Sink) Emit(ev Event) {
 	if s == nil {
 		return
 	}
-	s.finalize(&ev)
+	if ev.CreatedAt == "" {
+		ev.CreatedAt = time.Now().UTC().Format(FixedRFC3339Nano)
+	}
 	s.mu.RLock()
 	if s.closed {
 		s.mu.RUnlock()
@@ -213,7 +233,9 @@ func (s *Sink) Emit(ev Event) {
 }
 
 // Close stops accepting new events and flushes all buffered events until
-// drained or ctx expires. Safe to call multiple times or on a nil *Sink.
+// drained or ctx expires. If ctx expires while an HTTP delivery is in flight,
+// the in-flight request is cancelled immediately. Safe to call multiple times
+// or on a nil *Sink.
 func (s *Sink) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
@@ -224,7 +246,6 @@ func (s *Sink) Close(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true
-		s.shutdownCtx = ctx
 		close(s.ch)
 	}
 	s.mu.Unlock()
@@ -232,7 +253,17 @@ func (s *Sink) Close(ctx context.Context) error {
 	select {
 	case <-s.done:
 		return nil
+	default:
+	}
+
+	stopCancel := context.AfterFunc(ctx, s.baseCancel)
+	defer stopCancel()
+
+	select {
+	case <-s.done:
+		return nil
 	case <-ctx.Done():
+		s.baseCancel()
 		return ctx.Err()
 	}
 }
@@ -251,7 +282,7 @@ func (s *Sink) Stats() Stats {
 }
 
 // SanitizeToken returns a safe, bounded printable ASCII value for caller-supplied
-// correlation/context headers (rejecting control characters, whitespace, and oversized input).
+// correlation/context tokens (rejecting control characters, whitespace, and oversized input).
 func SanitizeToken(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "" || len(v) > 128 {
@@ -265,7 +296,20 @@ func SanitizeToken(v string) string {
 	return v
 }
 
-func (s *Sink) finalize(ev *Event) {
+func sanitizeActor(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 256 {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < 0x20 || v[i] >= 0x7f {
+			return ""
+		}
+	}
+	return v
+}
+
+func (s *Sink) finalize(ev *Event) bool {
 	if ev.Kind == "" {
 		ev.Kind = s.cfg.Kind
 	}
@@ -274,6 +318,7 @@ func (s *Sink) finalize(ev *Event) {
 	}
 	ev.OrgID = SanitizeToken(ev.OrgID)
 	ev.WorkspaceID = SanitizeToken(ev.WorkspaceID)
+	ev.Actor = sanitizeActor(ev.Actor)
 	ev.OperationID = SanitizeToken(ev.OperationID)
 	if ev.Causation != nil {
 		ev.Causation.AttemptID = SanitizeToken(ev.Causation.AttemptID)
@@ -287,46 +332,22 @@ func (s *Sink) finalize(ev *Event) {
 
 	canonical, err := canonicalEventBytes(*ev)
 	if err != nil {
-		return
+		return false
 	}
 	digestSum := sha256.Sum256(canonical)
 	ev.Digest = "sha256:" + hex.EncodeToString(digestSum[:])
 
-	// Deterministic idempotent event_id when operation_id is present;
-	// unique per-event hash otherwise.
-	if ev.OperationID != "" {
-		idPayload, _ := canonicalEventBytes(Event{
-			Kind:        ev.Kind,
-			EventType:   ev.EventType,
-			Phase:       ev.Phase,
-			Outcome:     ev.Outcome,
-			OrgID:       ev.OrgID,
-			WorkspaceID: ev.WorkspaceID,
-			Actor:       ev.Actor,
-			Action:      ev.Action,
-			OperationID: ev.OperationID,
-			SourceRef:   ev.SourceRef,
-			Summary: Summary{
-				Protocol:     ev.Summary.Protocol,
-				Method:       ev.Summary.Method,
-				PathTemplate: ev.Summary.PathTemplate,
-				FullMethod:   ev.Summary.FullMethod,
-				CapabilityID: ev.Summary.CapabilityID,
-			},
-		})
-		h := sha256.New()
-		h.Write([]byte("exposure.event.idempotent.v1\x00"))
-		h.Write(idPayload)
-		ev.EventID = hex.EncodeToString(h.Sum(nil))
-	} else {
-		var nonce [16]byte
-		_, _ = rand.Read(nonce[:])
-		h := sha256.New()
-		h.Write([]byte("exposure.event.v1\x00"))
-		h.Write(canonical)
-		h.Write(nonce[:])
-		ev.EventID = hex.EncodeToString(h.Sum(nil))
-	}
+	// Every PEP event gets a unique server-generated 64-char hex event_id so
+	// unauthenticated callers cannot suppress or collide records by replaying
+	// correlation headers such as X-Attempt-ID.
+	var nonce [16]byte
+	_, _ = rand.Read(nonce[:])
+	h := sha256.New()
+	h.Write([]byte("exposure.event.v1\x00"))
+	h.Write(canonical)
+	h.Write(nonce[:])
+	ev.EventID = hex.EncodeToString(h.Sum(nil))
+	return true
 }
 
 func canonicalEventBytes(ev Event) ([]byte, error) {
@@ -340,42 +361,43 @@ func canonicalEventBytes(ev Event) ([]byte, error) {
 }
 
 func (s *Sink) loop() {
-	defer close(s.done)
+	defer func() {
+		s.baseCancel()
+		if s.ownsClient {
+			s.client.CloseIdleConnections()
+		}
+		close(s.done)
+	}()
 	ticker := time.NewTicker(s.cfg.FlushInterval)
 	defer ticker.Stop()
 
 	batch := make([]Event, 0, s.cfg.BatchSize)
-	flush := func(ctx context.Context) {
+	flush := func() {
 		if len(batch) == 0 {
 			return
 		}
-		s.sendBatch(ctx, batch)
+		s.sendBatch(s.baseCtx, batch)
+		clear(batch)
 		batch = batch[:0]
-	}
-
-	currentCtx := func() context.Context {
-		s.mu.RLock()
-		ctx := s.shutdownCtx
-		s.mu.RUnlock()
-		if ctx != nil {
-			return ctx
-		}
-		return context.Background()
 	}
 
 	for {
 		select {
 		case ev, ok := <-s.ch:
 			if !ok {
-				flush(currentCtx())
+				flush()
 				return
+			}
+			if !s.finalize(&ev) {
+				s.failed.Add(1)
+				continue
 			}
 			batch = append(batch, ev)
 			if len(batch) >= s.cfg.BatchSize {
-				flush(currentCtx())
+				flush()
 			}
 		case <-ticker.C:
-			flush(currentCtx())
+			flush()
 		}
 	}
 }

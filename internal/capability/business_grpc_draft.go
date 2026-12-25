@@ -185,18 +185,20 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	if d.proxy == nil || d.proxy.learner == nil || d.upstream == nil || d.maxBytes <= 0 || d.sem == nil {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
+	evSink := d.proxy.sink.Load()
 	var (
-		start    time.Time
-		org      string
-		method   string
-		selected businessCapability
-		matched  bool
-		actor    string
+		start       time.Time
+		verifiedOrg string
+		method      string
+		selected    businessCapability
+		matched     bool
+		actor       string
 	)
-	if d.proxy.sink != nil {
+	method, _ = grpc.MethodFromServerStream(stream)
+	if evSink != nil {
 		start = time.Now()
 		defer func() {
-			d.emitGRPCEvent(org, method, selected, matched, actor, retErr, start)
+			d.emitGRPCEvent(evSink, verifiedOrg, method, selected, matched, actor, retErr, start)
 		}()
 	}
 	// The native transport cancels both RecvMsg calls on deadline; do not
@@ -238,14 +240,13 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	if len(authVals) != 1 || len(orgVals) != 1 {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
-	var auth string
+	var auth, org string
 	var err error
 	auth, org, err = extractBearerHeader(authVals[0], orgVals[0])
 	if err != nil {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
-	method, ok = grpc.MethodFromServerStream(stream)
-	if !ok {
+	if method == "" {
 		return status.Error(codes.InvalidArgument, "invalid method")
 	}
 	cached, err := d.loadCatalog(stream.Context(), now.UTC())
@@ -306,7 +307,10 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 		return mapLearnerGRPCError(err)
 	}
 	expiry, subject, ok := verifyBusinessReceiptTyped(decisionJSON, evidence, selected.ActionID, org, cached.expiresAt, time.Now().UTC())
-	actor = subject
+	if subject != "" {
+		actor = subject
+		verifiedOrg = org
+	}
 	if !ok {
 		d.invalidateCatalog(cached)
 		return status.Error(codes.PermissionDenied, "denied")
@@ -325,13 +329,16 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	return stream.SendMsg(&response)
 }
 
-func (d *businessDraft) emitGRPCEvent(org, method string, selected businessCapability, matched bool, actor string, err error, start time.Time) {
-	if d.proxy == nil || d.proxy.sink == nil {
+func (d *businessDraft) emitGRPCEvent(evSink *sink.Sink, verifiedOrg, method string, selected businessCapability, matched bool, actor string, err error, start time.Time) {
+	if evSink == nil {
 		return
 	}
 	code := status.Code(err)
 	isDeny := code == codes.Unauthenticated || code == codes.PermissionDenied
-	if !d.proxy.sink.ShouldEmitGRPC(isDeny) {
+	if !matched && !isDeny {
+		return
+	}
+	if !evSink.ShouldEmitGRPC(isDeny) {
 		return
 	}
 	eventType := "exposure.grpc.completed"
@@ -357,11 +364,11 @@ func (d *businessDraft) emitGRPCEvent(org, method string, selected businessCapab
 			ResourceID:   selected.ResourceID,
 		}
 	}
-	d.proxy.sink.Emit(sink.Event{
+	evSink.Emit(sink.Event{
 		EventType: eventType,
 		Phase:     phase,
 		Outcome:   outcome,
-		OrgID:     org,
+		OrgID:     verifiedOrg,
 		Actor:     actor,
 		Action:    action,
 		Causation: &sink.Causation{Source: "grpc"},
@@ -430,13 +437,13 @@ func verifyBusinessReceiptTyped(raw []byte, ev businessDecisionEvidence, action,
 	if *r.Reason == "" || *r.ActionID != action || *r.OrganizationID != org || !contracts.IsPrincipalDigest(*r.PrincipalDigest) {
 		return time.Time{}, "", false
 	}
-	if !*r.Allowed {
-		return time.Time{}, r.ProviderCredential.Subject, false
-	}
 	issued, e1 := time.Parse(time.RFC3339Nano, *r.IssuedAt)
 	expiry, e2 := time.Parse(time.RFC3339Nano, *r.ExpiresAt)
 	if e1 != nil || e2 != nil || issued.After(now) || !expiry.After(now) || !expiry.After(issued) || expiry.Sub(issued) > 5*time.Second || expiry.After(catalogExpiry) {
 		return time.Time{}, "", false
+	}
+	if !*r.Allowed {
+		return time.Time{}, r.ProviderCredential.Subject, false
 	}
 	return expiry, r.ProviderCredential.Subject, true
 }
@@ -737,13 +744,13 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 			if i != len(b) || seen != allSeen || reason == "" {
 				return time.Time{}, "", false, true
 			}
-			if !allowed {
-				return time.Time{}, subject, false, true
-			}
 			issued, e1 := time.Parse(time.RFC3339Nano, issuedText)
 			expiry, e2 := time.Parse(time.RFC3339Nano, expiryText)
 			if e1 != nil || e2 != nil || issued.After(now) || !expiry.After(now) || !expiry.After(issued) || expiry.Sub(issued) > 5*time.Second || expiry.After(catalogExpiry) {
 				return time.Time{}, "", false, true
+			}
+			if !allowed {
+				return time.Time{}, subject, false, true
 			}
 			return expiry, subject, true, true
 		}

@@ -3,6 +3,7 @@ package sink
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -204,7 +205,7 @@ func TestFailOpenOnSlowSink5xxAndBufferSaturation(t *testing.T) {
 	}
 }
 
-func TestIdempotentEventIDWithOperationID(t *testing.T) {
+func TestUniqueEventIDEvenWithRepeatedAttemptID(t *testing.T) {
 	s := &Sink{cfg: config.SinkConfig{Kind: "audit"}}
 	e1 := Event{
 		EventType:   "exposure.request.completed",
@@ -213,28 +214,93 @@ func TestIdempotentEventIDWithOperationID(t *testing.T) {
 		OrgID:       "org-1",
 		Actor:       "user-1",
 		Action:      "item.write",
-		OperationID: "attempt-42",
+		OperationID: "replayed-attempt-id",
 		CreatedAt:   "2026-12-25T07:00:00.000000001Z",
 		Summary:     Summary{Protocol: "http", Method: "POST", PathTemplate: "/items/{id}", StatusCode: 200},
 	}
 	e2 := e1
-	e2.CreatedAt = "2026-12-25T07:00:01.000000002Z"
-	s.finalize(&e1)
-	s.finalize(&e2)
-	if e1.EventID != e2.EventID {
-		t.Fatalf("expected deterministic idempotent event_id for same operation_id: %s != %s", e1.EventID, e2.EventID)
+	if !s.finalize(&e1) || !s.finalize(&e2) {
+		t.Fatal("finalize failed")
 	}
-	if !hex64Re.MatchString(e1.EventID) {
-		t.Fatalf("unexpected event_id format: %q", e1.EventID)
+	if !hex64Re.MatchString(e1.EventID) || !hex64Re.MatchString(e2.EventID) {
+		t.Fatalf("unexpected event_id format: %q %q", e1.EventID, e2.EventID)
+	}
+	if e1.EventID == e2.EventID {
+		t.Fatal("replayed X-Attempt-ID must not collide on event_id")
+	}
+	if e1.Digest != e2.Digest || !digestRe.MatchString(e1.Digest) {
+		t.Fatalf("expected deterministic canonical digest for identical payload: %q vs %q", e1.Digest, e2.Digest)
+	}
+}
+
+func TestShouldEmitHTTPAdditiveDeniesAndCaseNormalization(t *testing.T) {
+	s := &Sink{
+		methods:       map[string]bool{"POST": true},
+		includeDenies: false,
+	}
+	if !s.ShouldEmitHTTP("post", true) {
+		t.Fatal("configured method denial should still emit when IncludeDenies=false")
+	}
+	if s.ShouldEmitHTTP("GET", true) {
+		t.Fatal("unconfigured method denial should not emit when IncludeDenies=false")
+	}
+	s.includeDenies = true
+	if !s.ShouldEmitHTTP("get", true) {
+		t.Fatal("any method denial should emit when IncludeDenies=true")
+	}
+}
+
+func TestCloseCancelsInFlightRequestAndIsIdempotent(t *testing.T) {
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case inFlight <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	s := New(config.SinkConfig{
+		URL:           srv.URL,
+		BufferSize:    8,
+		BatchSize:     1,
+		FlushInterval: time.Minute,
+		Timeout:       30 * time.Second,
+	}, nil)
+
+	s.Emit(Event{EventType: "exposure.request.completed", Phase: "committed", Outcome: "committed"})
+	<-inFlight
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := s.Close(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Close err=%v, want DeadlineExceeded", err)
+	}
+	// s.done must close well before the 30s Timeout, proving the in-flight HTTP call was cancelled.
+	select {
+	case <-s.done:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight HTTP delivery was not cancelled on Close timeout")
 	}
 
-	e3 := e1
-	e3.OperationID = ""
-	e4 := e3
-	s.finalize(&e3)
-	s.finalize(&e4)
-	if e3.EventID == e4.EventID {
-		t.Fatal("expected distinct event_id when operation_id is omitted")
+	// Emit after Close drops without panic; repeated Close returns nil once drained.
+	s.Emit(Event{EventType: "after-close"})
+	if st := s.Stats(); st.Dropped == 0 || st.Failed != 1 {
+		t.Fatalf("expected drop on Emit after Close and failed=1, stats=%+v", st)
+	}
+	expiredCtx, cancelExpired := context.WithCancel(context.Background())
+	cancelExpired()
+	if err := s.Close(expiredCtx); err != nil {
+		t.Fatalf("second Close on already-drained sink returned %v, want nil", err)
 	}
 }
 

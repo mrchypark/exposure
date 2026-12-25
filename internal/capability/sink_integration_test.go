@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -55,7 +56,10 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 	}))
 	defer sinkSrv.Close()
 
-	allowDecision := true
+	var allowDecision atomic.Bool
+	allowDecision.Store(true)
+	var upstreamStatus atomic.Int32
+	upstreamStatus.Store(http.StatusCreated)
 	grantAndUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v2/http-capabilities/decide" {
 			var in map[string]any
@@ -68,7 +72,7 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 				actionID = "item.read"
 			}
 			out := map[string]any{
-				"allowed":                  allowDecision,
+				"allowed":                  allowDecision.Load(),
 				"reason":                   "rbac",
 				"providerId":               in["providerId"],
 				"pepClientId":              in["pepClientId"],
@@ -98,7 +102,7 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
+		w.WriteHeader(int(upstreamStatus.Load()))
 		_, _ = w.Write([]byte(`{"response_secret":"super-secret-response-body"}`))
 	}))
 	defer grantAndUpstream.Close()
@@ -116,7 +120,7 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 		Resource:     &resource{Type: "item", ID: extractor{Kind: "pathSegment", Name: "id", Format: "asciiToken"}},
 		Query:        queryPolicy{Mode: "exact", Parameters: []queryParam{{Name: "q", Format: "asciiToken"}}},
 		Request:      requestPolicy{Body: "json", MaxBytes: 1024},
-		Response:     responsePolicy{MaxBytes: 1024, Redirects: "deny"},
+		Response:     responsePolicy{MaxBytes: 1024, Redirects: "deny", ErrorStatuses: []int{http.StatusForbidden}},
 	}
 	postCap.ContractDigest = capabilityDigest(postCap)
 	getCap := capability{
@@ -202,8 +206,8 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 		t.Fatalf("GET allow status=%d", w2.Code)
 	}
 
-	// 3. GET denied (403) -> emitted with actor=verified-user
-	allowDecision = false
+	// 3. GET denied (403) -> emitted with Grant-verified actor and org_id
+	allowDecision.Store(false)
 	req3 := httptest.NewRequest(http.MethodGet, "/workspaces/ws-9/items/i-1", nil)
 	req3.Header.Set("Authorization", "Bearer super-secret-jwt-token")
 	req3.Header.Set("X-Organization-ID", "org-1")
@@ -213,13 +217,26 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 		t.Fatalf("GET deny status=%d", w3.Code)
 	}
 
-	// 4. GET missing auth (401) -> emitted with empty actor
+	// 4. GET missing auth (401) -> emitted with empty actor and empty unverified org_id
 	req4 := httptest.NewRequest(http.MethodGet, "/workspaces/ws-9/items/i-1", nil)
-	req4.Header.Set("X-Organization-ID", "org-1")
+	req4.Header.Set("X-Organization-ID", "spoofed-org")
 	w4 := httptest.NewRecorder()
 	p.Handler().ServeHTTP(w4, req4)
 	if w4.Code != http.StatusUnauthorized {
 		t.Fatalf("GET unauth status=%d", w4.Code)
+	}
+
+	// 5. POST allowed by Grant, but upstream returns allowlisted 403 -> NOT misclassified as exposure.authz.denied
+	allowDecision.Store(true)
+	upstreamStatus.Store(http.StatusForbidden)
+	req5 := httptest.NewRequest(http.MethodPost, "/workspaces/ws-9/items/i-1?q=secret-query-val", bytes.NewBufferString(`{"body_secret":"super-secret-body"}`))
+	req5.Header.Set("Content-Type", "application/json")
+	req5.Header.Set("Authorization", "Bearer super-secret-jwt-token")
+	req5.Header.Set("X-Organization-ID", "org-1")
+	w5 := httptest.NewRecorder()
+	p.Handler().ServeHTTP(w5, req5)
+	if w5.Code != http.StatusForbidden {
+		t.Fatalf("POST upstream-403 status=%d", w5.Code)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -230,8 +247,8 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(gotEvents) != 3 {
-		t.Fatalf("got %d events, want 3: %+v", len(gotEvents), gotEvents)
+	if len(gotEvents) != 4 {
+		t.Fatalf("got %d events, want 4: %+v", len(gotEvents), gotEvents)
 	}
 
 	// Check event 1: POST committed
@@ -242,14 +259,20 @@ func TestHTTPProxySinkIntegrationAndSecurityGuardrails(t *testing.T) {
 
 	// Check event 2: GET 403 denied
 	e1 := gotEvents[1]
-	if e1.EventType != "exposure.authz.denied" || e1.Phase != "rejected" || e1.Outcome != "denied" || e1.Actor != "verified-user" || e1.Summary.StatusCode != http.StatusForbidden {
+	if e1.EventType != "exposure.authz.denied" || e1.Phase != "rejected" || e1.Outcome != "denied" || e1.Actor != "verified-user" || e1.OrgID != "org-1" || e1.Summary.StatusCode != http.StatusForbidden {
 		t.Fatalf("unexpected 403 event: %+v", e1)
 	}
 
-	// Check event 3: GET 401 denied
+	// Check event 3: GET 401 denied (must NOT trust spoofed unverified X-Organization-ID)
 	e2 := gotEvents[2]
-	if e2.EventType != "exposure.authz.denied" || e2.Phase != "rejected" || e2.Outcome != "denied" || e2.Actor != "" || e2.Summary.StatusCode != http.StatusUnauthorized {
+	if e2.EventType != "exposure.authz.denied" || e2.Phase != "rejected" || e2.Outcome != "denied" || e2.Actor != "" || e2.OrgID != "" || e2.Summary.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unexpected 401 event: %+v", e2)
+	}
+
+	// Check event 4: POST allowed by Grant, upstream 403 -> completed/failed (not authz.denied)
+	e3 := gotEvents[3]
+	if e3.EventType != "exposure.request.completed" || e3.Phase != "attempted" || e3.Outcome != "failed" || e3.Summary.StatusCode != http.StatusForbidden {
+		t.Fatalf("unexpected upstream-403 event: %+v", e3)
 	}
 
 	// Security guardrails: no secrets/bodies/query values anywhere in sink payloads
@@ -403,6 +426,13 @@ func TestGRPCUnarySinkIntegration(t *testing.T) {
 		t.Fatal("expected denied unary RPC to fail")
 	}
 
+	// 3. Unauthenticated unary RPC (missing auth metadata) -> must include FullMethod and empty OrgID
+	ctx3, cancel3 := context.WithTimeout(metadata.NewOutgoingContext(context.Background(), metadata.Pairs("x-organization-id", "spoofed-org")), time.Second)
+	defer cancel3()
+	if err := conn.Invoke(ctx3, "/fixture.Service/Get", &secretBody, &resp, grpc.ForceCodec(rawRPCCodec{})); err == nil {
+		t.Fatal("expected unauthenticated unary RPC to fail")
+	}
+
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelClose()
 	if err := evSink.Close(closeCtx); err != nil {
@@ -411,14 +441,17 @@ func TestGRPCUnarySinkIntegration(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(gotEvents) != 2 {
-		t.Fatalf("got %d gRPC events, want 2: %+v", len(gotEvents), gotEvents)
+	if len(gotEvents) != 3 {
+		t.Fatalf("got %d gRPC events, want 3: %+v", len(gotEvents), gotEvents)
 	}
 	if e := gotEvents[0]; e.EventType != "exposure.grpc.completed" || e.Phase != "committed" || e.Outcome != "committed" || e.Actor != "verified-user" || e.OrgID != "org" || e.Action != "read" || e.Summary.Protocol != "grpc" || e.Summary.FullMethod != "/fixture.Service/Get" || e.Summary.GRPCCode != "OK" {
 		t.Fatalf("unexpected allowed gRPC event: %+v", e)
 	}
-	if e := gotEvents[1]; e.EventType != "exposure.grpc.authz.denied" || e.Phase != "rejected" || e.Outcome != "denied" || e.Actor != "verified-user" || e.Summary.GRPCCode != "PermissionDenied" {
+	if e := gotEvents[1]; e.EventType != "exposure.grpc.authz.denied" || e.Phase != "rejected" || e.Outcome != "denied" || e.Actor != "verified-user" || e.OrgID != "org" || e.Summary.GRPCCode != "PermissionDenied" {
 		t.Fatalf("unexpected denied gRPC event: %+v", e)
+	}
+	if e := gotEvents[2]; e.EventType != "exposure.grpc.authz.denied" || e.Phase != "rejected" || e.Outcome != "denied" || e.Actor != "" || e.OrgID != "" || e.Summary.FullMethod != "/fixture.Service/Get" || e.Summary.GRPCCode != "Unauthenticated" {
+		t.Fatalf("unexpected unauthenticated gRPC event: %+v", e)
 	}
 
 	joined := strings.Join(rawPayloads, "\n")

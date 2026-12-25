@@ -200,13 +200,13 @@ event sink for both HTTP capability requests and unary business gRPC calls.
 When `EXPOSURE_SINK_URL` is unset, the sink is completely disabled with no
 background goroutines or memory allocation.
 
-- `EXPOSURE_SINK_URL`: HTTP(S) endpoint receiving `POST` JSON batches (`{"events":[...]}`).
-- `EXPOSURE_SINK_TOKEN` / `EXPOSURE_SINK_TOKEN_FILE`: optional Bearer token (mutually exclusive; omit both to send without `Authorization`).
+- `EXPOSURE_SINK_URL`: canonical HTTP(S) endpoint receiving `POST` JSON batches (`{"events":[...]}`).
+- `EXPOSURE_SINK_TOKEN` / `EXPOSURE_SINK_TOKEN_FILE`: optional Bearer token (mutually exclusive; omit both to send without `Authorization`; requires `https://` unless targeting literal loopback).
 - `EXPOSURE_SINK_KIND`: event `kind` value (default: `audit`).
-- `EXPOSURE_SINK_METHODS`: comma-separated HTTP methods to emit on completion, or `*` (default: `POST,PUT,PATCH,DELETE`).
-- `EXPOSURE_SINK_INCLUDE_DENIES`: emit `401`/`403` HTTP denials and `Unauthenticated`/`PermissionDenied` gRPC denials regardless of method (default: `true`).
+- `EXPOSURE_SINK_METHODS`: comma-separated HTTP methods to emit on completion, or `*` alone (default: `POST,PUT,PATCH,DELETE`).
+- `EXPOSURE_SINK_INCLUDE_DENIES`: emit PEP `401`/`403` HTTP authorization denials and `Unauthenticated`/`PermissionDenied` gRPC denials regardless of method (default: `true`).
 - `EXPOSURE_SINK_BUFFER_SIZE`: bounded in-memory queue size (default: `1024`, `1..65536`).
-- `EXPOSURE_SINK_BATCH_SIZE`: max events per batch POST (default: `64`, `1..1000`).
+- `EXPOSURE_SINK_BATCH_SIZE`: max events per batch POST (default: `64`, `1..1000`, must not exceed `EXPOSURE_SINK_BUFFER_SIZE`).
 - `EXPOSURE_SINK_FLUSH_INTERVAL`: periodic flush interval (default: `1s`, `10ms..1m`).
 - `EXPOSURE_SINK_TIMEOUT`: per-batch HTTP delivery timeout (default: `5s`, `100ms..1m`).
 
@@ -214,8 +214,12 @@ Slow, unavailable, or 5xx sink responses and full buffers never block or delay
 PEP responses; drops and delivery failures are counted and exposed on the admin
 listener at `GET /sink-stats` when enabled. On graceful shutdown, Exposure
 drains and flushes buffered events within `EXPOSURE_SHUTDOWN_TIMEOUT` after
-in-flight HTTP and gRPC requests complete. Events never include raw
-request/response bodies, credentials, cookies, or raw query strings.
+in-flight HTTP and gRPC requests complete; an incomplete flush is logged without
+failing process exit. Events record only Grant-verified `org_id` and `actor`
+identities, validated workspace path captures (`workspaceId`/`workspace_id`/`workspace`),
+and sanitized correlation headers (`X-Attempt-ID`, `X-Causation-Event-ID`).
+Events never include raw request/response bodies, credentials, cookies, or raw
+query strings.
 
 ## Verification
 

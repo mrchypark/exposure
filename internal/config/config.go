@@ -236,22 +236,35 @@ func loadSinkConfig() (SinkConfig, error) {
 			return SinkConfig{}, fmt.Errorf("cannot read sink token file")
 		}
 		sc.Token = strings.TrimSpace(string(b))
+		if sc.Token == "" {
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_TOKEN_FILE must not be empty")
+		}
 	} else {
 		sc.Token = tokEnv
 	}
-	if sc.Token != "" && strings.IndexFunc(sc.Token, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
-		return SinkConfig{}, fmt.Errorf("sink token must contain printable ASCII without whitespace")
+	if sc.Token != "" {
+		if strings.IndexFunc(sc.Token, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
+			return SinkConfig{}, fmt.Errorf("sink token must contain printable ASCII without whitespace")
+		}
+		u, _ := url.Parse(rawURL)
+		ip := net.ParseIP(u.Hostname())
+		if u.Scheme != "https" && (ip == nil || !ip.IsLoopback()) {
+			return SinkConfig{}, fmt.Errorf("sink token requires https unless targeting literal loopback")
+		}
 	}
 	if v := os.Getenv("EXPOSURE_SINK_METHODS"); v != "" {
 		parts := strings.Split(v, ",")
 		methods := make([]string, 0, len(parts))
 		seen := make(map[string]bool, len(parts))
+		hasWildcard := false
 		for _, p := range parts {
 			m := strings.ToUpper(strings.TrimSpace(p))
-			if m == "" {
-				continue
+			if m == "" || len(m) > 16 {
+				return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_METHODS contains invalid HTTP method")
 			}
-			if m != "*" && strings.IndexFunc(m, func(r rune) bool { return r < 'A' || r > 'Z' }) >= 0 {
+			if m == "*" {
+				hasWildcard = true
+			} else if strings.IndexFunc(m, func(r rune) bool { return r < 'A' || r > 'Z' }) >= 0 {
 				return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_METHODS contains invalid HTTP method")
 			}
 			if !seen[m] {
@@ -259,8 +272,8 @@ func loadSinkConfig() (SinkConfig, error) {
 				methods = append(methods, m)
 			}
 		}
-		if len(methods) == 0 {
-			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_METHODS must contain at least one method")
+		if len(methods) == 0 || (hasWildcard && len(methods) > 1) {
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_METHODS must list HTTP methods or * alone")
 		}
 		sc.Methods = methods
 	}
@@ -302,22 +315,28 @@ func loadSinkConfig() (SinkConfig, error) {
 		}
 		sc.Timeout = d
 	}
+	if sc.BatchSize > sc.BufferSize {
+		return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_BATCH_SIZE must not exceed EXPOSURE_SINK_BUFFER_SIZE")
+	}
 	return sc, nil
 }
 
 func validateSinkURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || raw == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+	if raw == "" || strings.Contains(raw, "#") || strings.IndexFunc(raw, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
 		return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
 	}
-	if strings.IndexFunc(raw, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
-		return fmt.Errorf("must contain only printable ASCII")
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
 	}
 	origin := u.Scheme + "://" + u.Host
 	if err := validateFixedOrigin(origin); err != nil {
 		return err
 	}
-	if strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "//") {
+	if raw != origin+u.Path {
+		return fmt.Errorf("must use a canonical URL spelling")
+	}
+	if strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "//") || strings.IndexFunc(u.Path, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
 		return fmt.Errorf("must use a clean path")
 	}
 	for _, seg := range strings.Split(u.Path, "/") {

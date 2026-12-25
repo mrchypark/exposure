@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/mrchypark/exposure/internal/capability"
 	"github.com/mrchypark/exposure/internal/config"
+	"github.com/mrchypark/exposure/internal/sink"
 )
 
 func TestStreamHealthIsListenerLivenessOnly(t *testing.T) {
@@ -78,5 +81,40 @@ func TestRuntimeClientsDoNotFollowRedirects(t *testing.T) {
 	}
 	if targetCalls.Load() != 0 {
 		t.Fatal("redirect target called")
+	}
+}
+
+func TestAdminSinkStatsEndpoint(t *testing.T) {
+	wOff := httptest.NewRecorder()
+	proxyAdmin(nil, nil, nil, nil).ServeHTTP(wOff, httptest.NewRequest(http.MethodGet, "/sink-stats", nil))
+	if wOff.Code != http.StatusNotFound {
+		t.Fatalf("disabled sink-stats status=%d, want 404", wOff.Code)
+	}
+
+	sinkSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sinkSrv.Close()
+	s := sink.New(config.SinkConfig{
+		URL:           sinkSrv.URL,
+		BufferSize:    8,
+		BatchSize:     4,
+		FlushInterval: time.Minute,
+		Timeout:       time.Second,
+	}, nil)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Close(ctx)
+	}()
+
+	wOn := httptest.NewRecorder()
+	proxyAdmin(nil, nil, nil, s).ServeHTTP(wOn, httptest.NewRequest(http.MethodGet, "/sink-stats", nil))
+	if wOn.Code != http.StatusOK {
+		t.Fatalf("enabled sink-stats status=%d, want 200", wOn.Code)
+	}
+	var st sink.Stats
+	if err := json.Unmarshal(wOn.Body.Bytes(), &st); err != nil {
+		t.Fatalf("invalid sink-stats JSON: %v", err)
 	}
 }

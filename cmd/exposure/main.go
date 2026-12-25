@@ -45,11 +45,17 @@ func runCapabilityProxy(cfg config.Config) error {
 		return err
 	}
 	eventSink := sink.New(cfg.Sink, nil)
+	sinkClosed := false
 	if eventSink != nil {
 		p.SetSink(eventSink)
 		defer func() {
+			if sinkClosed {
+				return
+			}
 			// Fallback close if startup fails before the graceful shutdown path.
-			_ = eventSink.Close(context.Background())
+			fallbackCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+			defer cancel()
+			_ = eventSink.Close(fallbackCtx)
 		}()
 	}
 	if cfg.LearnerGRPCTarget != "" {
@@ -141,16 +147,20 @@ func runCapabilityProxy(cfg config.Config) error {
 	go func() { defer wg.Done(); adminErr = admin.Shutdown(shutdown) }()
 	wg.Wait()
 	refreshWG.Wait()
-	var sinkErr error
 	if eventSink != nil {
-		sinkErr = eventSink.Close(shutdown)
+		sinkClosed = true
+		sinkErr := eventSink.Close(shutdown)
 		st := eventSink.Stats()
-		slog.Info("event sink flushed", "enqueued", st.Enqueued, "sent", st.Sent, "dropped", st.Dropped, "failed", st.Failed, "error", sinkErr)
+		if sinkErr != nil {
+			slog.Warn("event sink flush incomplete", "enqueued", st.Enqueued, "sent", st.Sent, "dropped", st.Dropped, "failed", st.Failed, "error", sinkErr)
+		} else {
+			slog.Info("event sink flushed", "enqueued", st.Enqueued, "sent", st.Sent, "dropped", st.Dropped, "failed", st.Failed)
+		}
 	}
 	if err != nil && errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
-	return errors.Join(dataErr, adminErr, sinkErr, err)
+	return errors.Join(dataErr, adminErr, err)
 }
 
 func proxyAdmin(p *capability.Proxy, business *capability.BusinessServer, stream *capability.StreamServer, eventSink *sink.Sink) http.Handler {
