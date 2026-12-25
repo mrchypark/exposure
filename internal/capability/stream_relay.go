@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +41,9 @@ type streamPilot struct {
 	limit       int
 	maxFrames   int
 	sem         chan struct{}
+	streamOpts  []grpc.CallOption
+	checkPrefix []byte
+	checkSuffix []byte
 }
 
 func newStreamPilot(p *Proxy, target, method string, descriptor []byte, digest, provider, org, action, resource, resourceKey string, selectors []string, fixed map[string]string, limit, maxFrames int) (*streamPilot, error) {
@@ -80,7 +84,22 @@ func newStreamPilot(p *Proxy, target, method string, descriptor []byte, digest, 
 	if err != nil {
 		return nil, err
 	}
-	return &streamPilot{proxy: p, upstream: conn, method: method, provider: provider, org: org, action: action, resource: resource, resourceKey: resourceKey, selectors: append([]string(nil), selectors...), fixed: fixedCopy, limit: limit, maxFrames: maxFrames, sem: make(chan struct{}, 16)}, nil
+	opts := []grpc.CallOption{
+		grpc.ForceCodec(rawRPCCodec{}),
+		grpc.MaxCallRecvMsgSize(streamFrameWireMax),
+		grpc.MaxCallSendMsgSize(streamRequestMax),
+	}
+	var pre []byte
+	pre = append(pre, `{"checks":[{"action":`...)
+	pre = strconv.AppendQuote(pre, action)
+	pre = append(pre, `,"resource":{"id":`...)
+	var suf []byte
+	suf = append(suf, `,"provider":`...)
+	suf = strconv.AppendQuote(suf, provider)
+	suf = append(suf, `,"type":`...)
+	suf = strconv.AppendQuote(suf, resource)
+	suf = append(suf, `}}]}`...)
+	return &streamPilot{proxy: p, upstream: conn, method: method, provider: provider, org: org, action: action, resource: resource, resourceKey: resourceKey, selectors: append([]string(nil), selectors...), fixed: fixedCopy, limit: limit, maxFrames: maxFrames, sem: make(chan struct{}, 16), streamOpts: opts, checkPrefix: pre, checkSuffix: suf}, nil
 }
 
 func serverStreamMethod(raw []byte, method string) bool {
@@ -124,7 +143,7 @@ func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
 		return status.Error(codes.PermissionDenied, "denied")
 	}
 	md, ok := metadata.FromIncomingContext(stream.Context())
-	if !ok || len(md.Get("authorization")) != 1 || len(md.Get("x-organization-id")) != 1 || md.Get("x-organization-id")[0] != s.org {
+	if !ok || len(md["authorization"]) != 1 || len(md["x-organization-id"]) != 1 || md["x-organization-id"][0] != s.org {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
 	for k, values := range md {
@@ -147,18 +166,18 @@ func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
 			}
 		}
 	}
-	out := metadata.MD{}
+	out := make(metadata.MD, len(s.selectors))
 	for _, key := range s.selectors {
-		values := md.Get(key)
+		values := md[key]
 		if len(values) != 1 || !streamSelectorValue(values[0]) {
 			return status.Error(codes.InvalidArgument, "missing selector")
 		}
 		if expected, fixed := s.fixed[key]; fixed && expected != values[0] {
 			return status.Error(codes.PermissionDenied, "denied")
 		}
-		out.Set(key, values[0])
+		out[key] = values
 	}
-	auth, org, err := extractBearerHeader(md.Get("authorization")[0], s.org)
+	auth, org, err := extractBearerHeader(md["authorization"][0], s.org)
 	if err != nil || org != s.org {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
@@ -171,14 +190,14 @@ func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
 	}
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
-	if err := s.check(ctx, auth, org, out.Get(s.resourceKey)[0]); err != nil {
+	if err := s.check(ctx, auth, org, out[s.resourceKey][0]); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return status.Error(codes.Canceled, "canceled")
 	}
 	upstreamCtx := metadata.NewOutgoingContext(ctx, out)
-	up, err := s.upstream.NewStream(upstreamCtx, &grpc.StreamDesc{ServerStreams: true}, s.method, grpc.ForceCodec(rawRPCCodec{}), grpc.MaxCallRecvMsgSize(streamFrameWireMax), grpc.MaxCallSendMsgSize(streamRequestMax))
+	up, err := s.upstream.NewStream(upstreamCtx, &grpc.StreamDesc{ServerStreams: true}, s.method, s.streamOpts...)
 	if err != nil {
 		return status.Error(codes.Unavailable, "upstream unavailable")
 	}
@@ -238,21 +257,16 @@ type streamCheckResponse struct {
 }
 
 func (s *streamPilot) check(ctx context.Context, auth, org, resourceID string) error {
-	body, err := json.Marshal(streamCheckBatch{
-		Checks: []streamCheckItem{{
-			Action:   s.action,
-			Resource: streamCheckResource{Provider: s.provider, Type: s.resource, ID: resourceID},
-		}},
-	})
-	if err != nil {
-		return status.Error(codes.Unavailable, "unavailable")
-	}
+	var stack [256]byte
+	body := append(stack[:0], s.checkPrefix...)
+	body = strconv.AppendQuote(body, resourceID)
+	body = append(body, s.checkSuffix...)
 	decisionJSON, err := s.proxy.learner.batchCheckProviderUser(ctx, s.provider, body, auth, org, s.proxy.cfg.AppAuthKey)
 	if err != nil {
 		return status.Error(codes.Unavailable, "authorization unavailable")
 	}
-	if allowed, reason, _, ok, handled := decodeStreamCheckFast(decisionJSON); handled {
-		if !ok || reason == "" {
+	if allowed, hasReason, _, ok, handled := decodeStreamCheckFast(decisionJSON); handled {
+		if !ok || !hasReason {
 			return status.Error(codes.Unavailable, "authorization unavailable")
 		}
 		if !allowed {

@@ -70,6 +70,7 @@ type Event struct {
 	Summary     Summary    `json:"summary"`
 	Digest      string     `json:"digest"`
 	CreatedAt   string     `json:"created_at"`
+	createdUnix int64
 }
 
 // Stats reports cumulative non-blocking sink counters.
@@ -194,7 +195,15 @@ func (s *Sink) ShouldEmitHTTP(method string, isDeny bool) bool {
 	if isDeny && s.includeDenies {
 		return true
 	}
-	return s.allMethods || s.methods[strings.ToUpper(method)]
+	if s.allMethods || s.methods[method] {
+		return true
+	}
+	for i := 0; i < len(method); i++ {
+		if method[i] >= 'a' && method[i] <= 'z' {
+			return s.methods[strings.ToUpper(method)]
+		}
+	}
+	return false
 }
 
 // ShouldEmitGRPC reports whether a gRPC unary request outcome should be emitted.
@@ -215,7 +224,7 @@ func (s *Sink) Emit(ev Event) {
 		return
 	}
 	if ev.CreatedAt == "" {
-		ev.CreatedAt = time.Now().UTC().Format(FixedRFC3339Nano)
+		ev.createdUnix = time.Now().UnixNano()
 	}
 	s.mu.RLock()
 	if s.closed {
@@ -309,12 +318,26 @@ func sanitizeActor(v string) string {
 	return v
 }
 
+var eventBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 512)) },
+}
+
+func formatFixedRFC3339Nano(unixNano int64) string {
+	t := time.Unix(0, unixNano).UTC()
+	var buf [30]byte
+	return string(t.AppendFormat(buf[:0], FixedRFC3339Nano))
+}
+
 func (s *Sink) finalize(ev *Event) bool {
 	if ev.Kind == "" {
 		ev.Kind = s.cfg.Kind
 	}
 	if ev.CreatedAt == "" {
-		ev.CreatedAt = time.Now().UTC().Format(FixedRFC3339Nano)
+		if ev.createdUnix != 0 {
+			ev.CreatedAt = formatFixedRFC3339Nano(ev.createdUnix)
+		} else {
+			ev.CreatedAt = formatFixedRFC3339Nano(time.Now().UnixNano())
+		}
 	}
 	ev.OrgID = SanitizeToken(ev.OrgID)
 	ev.WorkspaceID = SanitizeToken(ev.WorkspaceID)
@@ -330,12 +353,22 @@ func (s *Sink) finalize(ev *Event) bool {
 	ev.EventID = ""
 	ev.Digest = ""
 
-	canonical, err := canonicalEventBytes(*ev)
-	if err != nil {
+	buf := eventBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer eventBufPool.Put(buf)
+
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(*ev); err != nil {
 		return false
 	}
+	canonical := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+
 	digestSum := sha256.Sum256(canonical)
-	ev.Digest = "sha256:" + hex.EncodeToString(digestSum[:])
+	var digestBuf [71]byte
+	copy(digestBuf[:7], "sha256:")
+	hex.Encode(digestBuf[7:], digestSum[:])
+	ev.Digest = string(digestBuf[:])
 
 	// Every PEP event gets a unique server-generated 64-char hex event_id so
 	// unauthenticated callers cannot suppress or collide records by replaying
@@ -346,18 +379,11 @@ func (s *Sink) finalize(ev *Event) bool {
 	h.Write([]byte("exposure.event.v1\x00"))
 	h.Write(canonical)
 	h.Write(nonce[:])
-	ev.EventID = hex.EncodeToString(h.Sum(nil))
+	var idSum [sha256.Size]byte
+	var idHex [64]byte
+	hex.Encode(idHex[:], h.Sum(idSum[:0]))
+	ev.EventID = string(idHex[:])
 	return true
-}
-
-func canonicalEventBytes(ev Event) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(ev); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
 }
 
 func (s *Sink) loop() {

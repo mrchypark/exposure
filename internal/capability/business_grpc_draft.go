@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -80,9 +81,29 @@ type businessDecisionReceipt struct {
 }
 
 type cachedBusinessCatalog struct {
-	catalog   *businessCatalog
-	byMethod  map[string]businessCapability
-	expiresAt time.Time
+	catalog        *businessCatalog
+	byMethod       map[string]businessCapability
+	evidencePrefix map[string][]byte
+	expiresAt      time.Time
+}
+
+const maxPooledRPCBuf = 64 << 10
+
+var rpcBufPool = sync.Pool{
+	New: func() any { b := make([]byte, 0, 4096); return &b },
+}
+
+func getRPCBuf() *[]byte {
+	p := rpcBufPool.Get().(*[]byte)
+	*p = (*p)[:0]
+	return p
+}
+
+func putRPCBuf(p *[]byte) {
+	if cap(*p) <= maxPooledRPCBuf {
+		*p = (*p)[:0]
+		rpcBufPool.Put(p)
+	}
 }
 
 // businessDraft supports isolated tests only. Upstream authentication is not
@@ -92,10 +113,11 @@ type businessDraft struct {
 	upstream    *grpc.ClientConn
 	descriptors map[string][]byte
 	// Explicitly reviewed full-call resource assignments, not caller input.
-	allowed    map[string]businessCapability
-	catalogPin string
-	maxBytes   int
-	sem        chan struct{}
+	allowed      map[string]businessCapability
+	catalogPin   string
+	maxBytes     int
+	sem          chan struct{}
+	upstreamOpts []grpc.CallOption
 
 	catMu     sync.RWMutex
 	refreshMu sync.Mutex
@@ -114,7 +136,12 @@ func newBusinessDraft(p *Proxy, target string, desc map[string][]byte, allowed m
 	if err != nil {
 		return nil, err
 	}
-	return &businessDraft{proxy: p, upstream: conn, descriptors: desc, allowed: allowed, catalogPin: pin, maxBytes: max, sem: make(chan struct{}, 32)}, nil
+	opts := []grpc.CallOption{
+		grpc.ForceCodec(rawRPCCodec{}),
+		grpc.MaxCallRecvMsgSize(max),
+		grpc.MaxCallSendMsgSize(max),
+	}
+	return &businessDraft{proxy: p, upstream: conn, descriptors: desc, allowed: allowed, catalogPin: pin, maxBytes: max, sem: make(chan struct{}, 32), upstreamOpts: opts}, nil
 }
 
 // A single constructor keeps size, concurrency and compression controls in
@@ -156,12 +183,43 @@ func (d *businessDraft) loadCatalog(ctx context.Context, now time.Time) (*cached
 		return nil, err
 	}
 	byMethod := make(map[string]businessCapability, len(cat.Capabilities))
+	evidencePrefix := make(map[string][]byte, len(cat.Capabilities))
+	emptyHash := shaBytes(nil)
 	for _, cap := range cat.Capabilities {
 		if cap.Enabled {
 			byMethod[cap.FullMethod] = cap
+			var pre []byte
+			pre = append(pre, `{"wireVersion":1,"providerId":`...)
+			pre = strconv.AppendQuote(pre, cat.ProviderID)
+			pre = append(pre, `,"pepClientId":`...)
+			pre = strconv.AppendQuote(pre, cat.PepClientID)
+			pre = append(pre, `,"pepPolicyRevision":`...)
+			pre = strconv.AppendInt(pre, cat.PepPolicyRevision, 10)
+			pre = append(pre, `,"catalogGeneration":`...)
+			pre = strconv.AppendUint(pre, cat.Generation, 10)
+			pre = append(pre, `,"catalogDigest":`...)
+			pre = strconv.AppendQuote(pre, cat.CatalogDigest)
+			pre = append(pre, `,"capabilityId":`...)
+			pre = strconv.AppendQuote(pre, cap.CapabilityID)
+			pre = append(pre, `,"capabilityVersion":`...)
+			pre = strconv.AppendUint(pre, cap.Version, 10)
+			pre = append(pre, `,"contractDigest":`...)
+			pre = strconv.AppendQuote(pre, cap.ContractDigest)
+			pre = append(pre, `,"fullMethod":`...)
+			pre = strconv.AppendQuote(pre, cap.FullMethod)
+			pre = append(pre, `,"descriptorDigest":`...)
+			pre = strconv.AppendQuote(pre, cap.DescriptorDigest)
+			pre = append(pre, `,"rpcKind":"unary","resourceType":`...)
+			pre = strconv.AppendQuote(pre, cap.ResourceType)
+			pre = append(pre, `,"resourceId":`...)
+			pre = strconv.AppendQuote(pre, cap.ResourceID)
+			pre = append(pre, `,"forwardedMetadataDigest":"`...)
+			pre = append(pre, emptyHash...)
+			pre = append(pre, `","messageDigest":"`...)
+			evidencePrefix[cap.FullMethod] = pre
 		}
 	}
-	next := &cachedBusinessCatalog{catalog: cat, byMethod: byMethod, expiresAt: exp}
+	next := &cachedBusinessCatalog{catalog: cat, byMethod: byMethod, evidencePrefix: evidencePrefix, expiresAt: exp}
 	d.catMu.Lock()
 	if d.catEpoch == epoch && (d.cached == nil || next.catalog.Generation >= d.cached.catalog.Generation) {
 		d.cached = next
@@ -235,8 +293,8 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 			return status.Error(codes.InvalidArgument, "unsupported metadata")
 		}
 	}
-	authVals := md.Get("authorization")
-	orgVals := md.Get("x-organization-id")
+	authVals := md["authorization"]
+	orgVals := md["x-organization-id"]
 	if len(authVals) != 1 || len(orgVals) != 1 {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
@@ -260,8 +318,9 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 		return status.Error(codes.PermissionDenied, "denied")
 	}
 	matched = true
-	var body []byte
-	if err := stream.RecvMsg(&body); err != nil || uint64(len(body)) > selected.MaxMessageBytes || len(body) > d.maxBytes {
+	bodyPtr := getRPCBuf()
+	defer putRPCBuf(bodyPtr)
+	if err := stream.RecvMsg(bodyPtr); err != nil || uint64(len(*bodyPtr)) > selected.MaxMessageBytes || len(*bodyPtr) > d.maxBytes {
 		return status.Error(codes.InvalidArgument, "invalid request")
 	}
 	var extra []byte
@@ -272,8 +331,12 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
-	binding := base64.RawURLEncoding.EncodeToString(nonce[:])
+	var bindingBuf [32]byte
+	base64.RawURLEncoding.Encode(bindingBuf[:], nonce[:])
+	binding := string(bindingBuf[:])
 	catalog := cached.catalog
+	msgDigest := shaBytes(*bodyPtr)
+	credDigest := credentialDigest(auth)
 	evidence := businessDecisionEvidence{
 		WireVersion:              1,
 		ProviderID:               catalog.ProviderID,
@@ -289,14 +352,25 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 		RPCKind:                  "unary",
 		ResourceType:             selected.ResourceType,
 		ResourceID:               selected.ResourceID,
-		MessageDigest:            shaBytes(body),
-		MessageLength:            len(body),
+		MessageDigest:            msgDigest,
+		MessageLength:            len(*bodyPtr),
 		ForwardedMetadataDigest:  shaBytes(nil),
-		ProviderCredentialDigest: credentialDigest(auth),
+		ProviderCredentialDigest: credDigest,
 		RequestBinding:           binding,
 	}
-	wire, err := json.Marshal(evidence)
-	if err != nil || len(wire) > grpcPayloadLimit {
+	wirePtr := getRPCBuf()
+	defer putRPCBuf(wirePtr)
+	wire := append(*wirePtr, cached.evidencePrefix[method]...)
+	wire = append(wire, msgDigest...)
+	wire = append(wire, `","messageLength":`...)
+	wire = strconv.AppendInt(wire, int64(len(*bodyPtr)), 10)
+	wire = append(wire, `,"providerCredentialDigest":"`...)
+	wire = append(wire, credDigest...)
+	wire = append(wire, `","requestBinding":"`...)
+	wire = append(wire, binding...)
+	wire = append(wire, `"}`...)
+	*wirePtr = wire
+	if len(wire) > grpcPayloadLimit {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
 	decisionJSON, err := d.proxy.learner.decideGrpc(stream.Context(), wire, auth, org, d.proxy.cfg.AppAuthKey)
@@ -319,8 +393,10 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	defer stop()
 	// The request was authorized as raw bytes. Never forward caller metadata or
 	// learner credentials, and never retry an uncertain upstream invocation.
+	// response is handed directly to stream.SendMsg (which grpc-go may flush
+	// asynchronously), so it must not be returned to a pool on return.
 	var response []byte
-	if err := d.upstream.Invoke(upstreamCtx, method, &body, &response, grpc.ForceCodec(rawRPCCodec{}), grpc.MaxCallRecvMsgSize(d.maxBytes), grpc.MaxCallSendMsgSize(d.maxBytes)); err != nil {
+	if err := d.upstream.Invoke(upstreamCtx, method, bodyPtr, &response, d.upstreamOpts...); err != nil {
 		return status.Error(codes.Unavailable, "upstream unavailable")
 	}
 	if len(response) > d.maxBytes {
@@ -457,7 +533,7 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 	const allSeen uint32 = (1 << 27) - 1
 	var seen uint32
 	var allowed bool
-	var subject, reason, issuedText, expiryText string
+	var subjectBytes, reasonBytes, issuedBytes, expiryBytes []byte
 
 	mark := func(bit uint32) bool {
 		if seen&bit != 0 {
@@ -470,14 +546,14 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 		if !mark(bit) {
 			return false, true
 		}
-		v, n, esc, sok := scanSimpleJSONString(b, i)
+		v, n, esc, sok := scanSimpleJSONBytes(b, i)
 		if !sok {
 			if esc {
 				return false, false
 			}
 			return false, true
 		}
-		if v != want {
+		if string(v) != want {
 			return false, true
 		}
 		i = n
@@ -499,7 +575,7 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 		if i >= len(b) || b[i] == '}' {
 			return time.Time{}, "", false, true
 		}
-		key, next, esc, sok := scanSimpleJSONString(b, i)
+		key, next, esc, sok := scanSimpleJSONBytes(b, i)
 		if !sok {
 			if esc {
 				return time.Time{}, "", false, false
@@ -511,7 +587,7 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 			return time.Time{}, "", false, true
 		}
 		i = skipJSONWS(b, i+1)
-		switch key {
+		switch string(key) {
 		case "wireVersion":
 			if !expectUint(uint64(ev.WireVersion), 1<<0) {
 				return time.Time{}, "", false, true
@@ -591,7 +667,7 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 			i = skipJSONWS(b, i+1)
 			var credSeen uint8
 			for {
-				ckey, cnext, cesc, csok := scanSimpleJSONString(b, i)
+				ckey, cnext, cesc, csok := scanSimpleJSONBytes(b, i)
 				if !csok {
 					if cesc {
 						return time.Time{}, "", false, false
@@ -603,37 +679,37 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 					return time.Time{}, "", false, true
 				}
 				i = skipJSONWS(b, i+1)
-				switch ckey {
+				switch string(ckey) {
 				case "subject":
 					if credSeen&1 != 0 {
 						return time.Time{}, "", false, true
 					}
 					credSeen |= 1
-					v, n, vesc, vsok := scanSimpleJSONString(b, i)
+					v, n, vesc, vsok := scanSimpleJSONBytes(b, i)
 					if !vsok {
 						if vesc {
 							return time.Time{}, "", false, false
 						}
 						return time.Time{}, "", false, true
 					}
-					if v == "" {
+					if len(v) == 0 {
 						return time.Time{}, "", false, true
 					}
-					subject = v
+					subjectBytes = v
 					i = n
 				case "audience":
 					if credSeen&2 != 0 {
 						return time.Time{}, "", false, true
 					}
 					credSeen |= 2
-					v, n, vesc, vsok := scanSimpleJSONString(b, i)
+					v, n, vesc, vsok := scanSimpleJSONBytes(b, i)
 					if !vsok {
 						if vesc {
 							return time.Time{}, "", false, false
 						}
 						return time.Time{}, "", false, true
 					}
-					if v == "" {
+					if len(v) == 0 {
 						return time.Time{}, "", false, true
 					}
 					i = n
@@ -674,14 +750,14 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 			if !mark(1 << 21) {
 				return time.Time{}, "", false, true
 			}
-			v, n, vesc, vsok := scanSimpleJSONString(b, i)
+			v, n, vesc, vsok := scanSimpleJSONBytes(b, i)
 			if !vsok {
 				if vesc {
 					return time.Time{}, "", false, false
 				}
 				return time.Time{}, "", false, true
 			}
-			reason = v
+			reasonBytes = v
 			i = n
 		case "actionId":
 			if ok, h := expectStr(action, 1<<22); !ok {
@@ -695,14 +771,14 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 			if !mark(1 << 24) {
 				return time.Time{}, "", false, true
 			}
-			v, n, vesc, vsok := scanSimpleJSONString(b, i)
+			v, n, vesc, vsok := scanSimpleJSONBytes(b, i)
 			if !vsok {
 				if vesc {
 					return time.Time{}, "", false, false
 				}
 				return time.Time{}, "", false, true
 			}
-			if !contracts.IsPrincipalDigest(v) {
+			if !isLowerHexBytes(v, 64) {
 				return time.Time{}, "", false, true
 			}
 			i = n
@@ -710,27 +786,27 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 			if !mark(1 << 25) {
 				return time.Time{}, "", false, true
 			}
-			v, n, vesc, vsok := scanSimpleJSONString(b, i)
+			v, n, vesc, vsok := scanSimpleJSONBytes(b, i)
 			if !vsok {
 				if vesc {
 					return time.Time{}, "", false, false
 				}
 				return time.Time{}, "", false, true
 			}
-			issuedText = v
+			issuedBytes = v
 			i = n
 		case "expiresAt":
 			if !mark(1 << 26) {
 				return time.Time{}, "", false, true
 			}
-			v, n, vesc, vsok := scanSimpleJSONString(b, i)
+			v, n, vesc, vsok := scanSimpleJSONBytes(b, i)
 			if !vsok {
 				if vesc {
 					return time.Time{}, "", false, false
 				}
 				return time.Time{}, "", false, true
 			}
-			expiryText = v
+			expiryBytes = v
 			i = n
 		default:
 			return time.Time{}, "", false, true
@@ -741,18 +817,18 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 		}
 		if b[i] == '}' {
 			i = skipJSONWS(b, i+1)
-			if i != len(b) || seen != allSeen || reason == "" {
+			if i != len(b) || seen != allSeen || len(reasonBytes) == 0 {
 				return time.Time{}, "", false, true
 			}
-			issued, e1 := time.Parse(time.RFC3339Nano, issuedText)
-			expiry, e2 := time.Parse(time.RFC3339Nano, expiryText)
+			issued, e1 := parseRFC3339NanoBytes(issuedBytes)
+			expiry, e2 := parseRFC3339NanoBytes(expiryBytes)
 			if e1 != nil || e2 != nil || issued.After(now) || !expiry.After(now) || !expiry.After(issued) || expiry.Sub(issued) > 5*time.Second || expiry.After(catalogExpiry) {
 				return time.Time{}, "", false, true
 			}
 			if !allowed {
-				return time.Time{}, subject, false, true
+				return time.Time{}, string(subjectBytes), false, true
 			}
-			return expiry, subject, true, true
+			return expiry, string(subjectBytes), true, true
 		}
 		if b[i] != ',' {
 			return time.Time{}, "", false, true

@@ -560,18 +560,80 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	p.emitHTTPEvent(evSink, r, cap, captures, resourceValue, verifiedOrg, actor, status, code, authzDenied, start)
 }
 
+var pathTokenTable = func() [256]bool {
+	var t [256]bool
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = true
+	}
+	t['.'] = true
+	t['-'] = true
+	t['_'] = true
+	t[':'] = true
+	return t
+}()
+
 func validateIncomingPath(r *http.Request) error {
-	if r.URL.IsAbs() || r.URL.Opaque != "" || strings.ContainsAny(r.URL.Path, "\\\x00") || path.Clean(r.URL.Path) != r.URL.Path || strings.Contains(r.URL.Path, "//") {
+	if r.URL.IsAbs() || r.URL.Opaque != "" {
 		return errors.New("noncanonical path")
 	}
-	for _, s := range strings.Split(r.URL.Path, "/") {
-		if s == "." || s == ".." {
-			return errors.New("dot path")
+	p := r.URL.Path
+	n := len(p)
+	if n == 0 || p[0] != '/' {
+		return errors.New("noncanonical path")
+	}
+	if n == 1 {
+		return nil
+	}
+	if p[n-1] == '/' {
+		return errors.New("noncanonical path")
+	}
+	segStart := 1
+	for i := 1; i <= n; i++ {
+		if i == n || p[i] == '/' {
+			segLen := i - segStart
+			if segLen == 0 {
+				return errors.New("noncanonical path")
+			}
+			if segLen == 1 && p[segStart] == '.' {
+				return errors.New("dot path")
+			}
+			if segLen == 2 && p[segStart] == '.' && p[segStart+1] == '.' {
+				return errors.New("dot path")
+			}
+			segStart = i + 1
+			continue
+		}
+		if p[i] == '\\' || p[i] == 0 {
+			return errors.New("noncanonical path")
 		}
 	}
 	return nil
 }
+
+func splitPathInto(s string, buf []string) []string {
+	if len(s) > 0 && s[0] == '/' {
+		s = s[1:]
+	}
+	out := buf[:0]
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == '/' {
+			out = append(out, s[start:i])
+			start = i + 1
+		}
+	}
+	return out
+}
+
 func findCapability(cs []capability, method, p string) (*capability, map[string]string) {
+	var pBuf [16]string
+	ps := splitPathInto(p, pBuf[:0])
 	var found *capability
 	var captures map[string]string
 	for i := range cs {
@@ -579,7 +641,7 @@ func findCapability(cs []capability, method, p string) (*capability, map[string]
 		if !c.Enabled || c.Method != method {
 			continue
 		}
-		m, ok := matchTemplateParameters(c.PathTemplate, p, c.PathParameters)
+		m, ok := matchTemplateSegments(c.PathTemplate, ps, c.PathParameters)
 		if !ok {
 			continue
 		}
@@ -590,41 +652,99 @@ func findCapability(cs []capability, method, p string) (*capability, map[string]
 	}
 	return found, captures
 }
+
 func matchTemplate(t, p string) (map[string]string, bool) {
 	return matchTemplateParameters(t, p, nil)
 }
+
 func matchTemplateParameters(t, p string, parameters []pathParameter) (map[string]string, bool) {
-	ts, ps := strings.Split(strings.TrimPrefix(t, "/"), "/"), strings.Split(strings.TrimPrefix(p, "/"), "/")
-	if len(ts) != len(ps) {
-		return nil, false
+	var pBuf [16]string
+	ps := splitPathInto(p, pBuf[:0])
+	return matchTemplateSegments(t, ps, parameters)
+}
+
+func matchTemplateSegments(t string, ps []string, parameters []pathParameter) (map[string]string, bool) {
+	if len(t) > 0 && t[0] == '/' {
+		t = t[1:]
 	}
-	out := map[string]string{}
-	for i := range ts {
-		if strings.HasPrefix(ts[i], "{") && strings.HasSuffix(ts[i], "}") {
-			n := strings.TrimSuffix(strings.TrimPrefix(ts[i], "{"), "}")
-			_, duplicate := out[n]
-			value := ps[i]
-			valid := validPathToken(value)
-			for _, parameter := range parameters {
-				if parameter.Name == n && parameter.Format == "utf8Segment" {
-					decoded, err := url.PathUnescape(value)
-					valid = err == nil && decoded != "" && validText(decoded, parameter.MaxBytes) && decoded != "." && decoded != ".." && !strings.ContainsAny(decoded, "/\\%")
-					value = decoded
-				}
-			}
-			if n == "" || duplicate || !valid {
+	segIdx := 0
+	start := 0
+	var paramCount int
+	// Pass 1: verify segment count and static segments with zero allocations.
+	for i := 0; i <= len(t); i++ {
+		if i == len(t) || t[i] == '/' {
+			if segIdx >= len(ps) {
 				return nil, false
 			}
-			out[n] = value
-		} else if ts[i] != ps[i] {
-			return nil, false
+			seg := t[start:i]
+			if len(seg) >= 2 && seg[0] == '{' && seg[len(seg)-1] == '}' {
+				paramCount++
+			} else if seg != ps[segIdx] {
+				return nil, false
+			}
+			segIdx++
+			start = i + 1
+		}
+	}
+	if segIdx != len(ps) {
+		return nil, false
+	}
+	if paramCount == 0 {
+		return map[string]string{}, true
+	}
+	// Pass 2: extract and validate parameters only after static segments match.
+	out := make(map[string]string, paramCount)
+	segIdx = 0
+	start = 0
+	for i := 0; i <= len(t); i++ {
+		if i == len(t) || t[i] == '/' {
+			seg := t[start:i]
+			if len(seg) >= 2 && seg[0] == '{' && seg[len(seg)-1] == '}' {
+				n := seg[1 : len(seg)-1]
+				if n == "" {
+					return nil, false
+				}
+				if _, duplicate := out[n]; duplicate {
+					return nil, false
+				}
+				value := ps[segIdx]
+				valid := validPathToken(value)
+				for _, parameter := range parameters {
+					if parameter.Name == n && parameter.Format == "utf8Segment" {
+						decoded, err := url.PathUnescape(value)
+						valid = err == nil && decoded != "" && validText(decoded, parameter.MaxBytes) && decoded != "." && decoded != ".." && !strings.ContainsAny(decoded, "/\\%")
+						value = decoded
+					}
+				}
+				if !valid {
+					return nil, false
+				}
+				out[n] = value
+			}
+			segIdx++
+			start = i + 1
 		}
 	}
 	return out, true
 }
 
 func validPathToken(v string) bool {
-	return v != "" && len(v) <= 256 && v != "." && v != ".." && strings.Trim(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:") == ""
+	n := len(v)
+	if n == 0 || n > 256 {
+		return false
+	}
+	if n == 1 && v[0] == '.' {
+		return false
+	}
+	if n == 2 && v[0] == '.' && v[1] == '.' {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if !pathTokenTable[v[i]] {
+			return false
+		}
+	}
+	return true
 }
 func canonicalQuery(raw string, policy queryPolicy) (string, error) {
 	if strings.Contains(raw, ";") {
@@ -1275,6 +1395,203 @@ func strictJSON(b []byte, dst any) error {
 // depth. encoding/json otherwise keeps the final occurrence, which could
 // make the authorization extractor and upstream consumer disagree.
 func rejectDuplicateJSONKeys(b []byte) error {
+	if err, handled := rejectDuplicateJSONKeysFast(b); handled {
+		return err
+	}
+	return rejectDuplicateJSONKeysDecoder(b)
+}
+
+func rejectDuplicateJSONKeysFast(b []byte) (error, bool) {
+	i := skipJSONWS(b, 0)
+	next, err, handled := scanJSONValueFast(b, i, 0)
+	if !handled {
+		return nil, false
+	}
+	if err != nil {
+		return err, true
+	}
+	next = skipJSONWS(b, next)
+	if next != len(b) {
+		return errors.New("trailing JSON"), true
+	}
+	return nil, true
+}
+
+func scanJSONValueFast(b []byte, i, depth int) (int, error, bool) {
+	if depth > 256 || i >= len(b) {
+		return i, nil, false
+	}
+	switch b[i] {
+	case '{':
+		i = skipJSONWS(b, i+1)
+		if i >= len(b) {
+			return i, nil, false
+		}
+		if b[i] == '}' {
+			return i + 1, nil, true
+		}
+		var keys [16][2]int
+		nKeys := 0
+		for {
+			if i >= len(b) || b[i] != '"' {
+				return i, nil, false
+			}
+			ks, ke, next, ok := scanUnescapedJSONString(b, i)
+			if !ok {
+				return i, nil, false
+			}
+			keyBytes := b[ks:ke]
+			for j := 0; j < nKeys; j++ {
+				if bytes.Equal(b[keys[j][0]:keys[j][1]], keyBytes) {
+					return next, errors.New("duplicate JSON key"), true
+				}
+			}
+			if nKeys >= len(keys) {
+				return i, nil, false
+			}
+			keys[nKeys] = [2]int{ks, ke}
+			nKeys++
+			i = skipJSONWS(b, next)
+			if i >= len(b) || b[i] != ':' {
+				return i, nil, false
+			}
+			i = skipJSONWS(b, i+1)
+			var err error
+			var handled bool
+			i, err, handled = scanJSONValueFast(b, i, depth+1)
+			if !handled || err != nil {
+				return i, err, handled
+			}
+			i = skipJSONWS(b, i)
+			if i >= len(b) {
+				return i, nil, false
+			}
+			if b[i] == '}' {
+				return i + 1, nil, true
+			}
+			if b[i] != ',' {
+				return i, nil, false
+			}
+			i = skipJSONWS(b, i+1)
+		}
+	case '[':
+		i = skipJSONWS(b, i+1)
+		if i >= len(b) {
+			return i, nil, false
+		}
+		if b[i] == ']' {
+			return i + 1, nil, true
+		}
+		for {
+			var err error
+			var handled bool
+			i, err, handled = scanJSONValueFast(b, i, depth+1)
+			if !handled || err != nil {
+				return i, err, handled
+			}
+			i = skipJSONWS(b, i)
+			if i >= len(b) {
+				return i, nil, false
+			}
+			if b[i] == ']' {
+				return i + 1, nil, true
+			}
+			if b[i] != ',' {
+				return i, nil, false
+			}
+			i = skipJSONWS(b, i+1)
+		}
+	case '"':
+		_, _, next, ok := scanUnescapedJSONString(b, i)
+		if !ok {
+			return i, nil, false
+		}
+		return next, nil, true
+	case 't':
+		if i+4 <= len(b) && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'e' {
+			return i + 4, nil, true
+		}
+		return i, nil, false
+	case 'f':
+		if i+5 <= len(b) && b[i+1] == 'a' && b[i+2] == 'l' && b[i+3] == 's' && b[i+4] == 'e' {
+			return i + 5, nil, true
+		}
+		return i, nil, false
+	case 'n':
+		if i+4 <= len(b) && b[i+1] == 'u' && b[i+2] == 'l' && b[i+3] == 'l' {
+			return i + 4, nil, true
+		}
+		return i, nil, false
+	default:
+		if b[i] == '-' || (b[i] >= '0' && b[i] <= '9') {
+			next, ok := scanSimpleJSONNumber(b, i)
+			if !ok {
+				return i, nil, false
+			}
+			return next, nil, true
+		}
+		return i, nil, false
+	}
+}
+
+func scanUnescapedJSONString(b []byte, i int) (int, int, int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, 0, i, false
+	}
+	start := i + 1
+	for j := start; j < len(b); j++ {
+		c := b[j]
+		if c == '"' {
+			return start, j, j + 1, true
+		}
+		if c == '\\' || c < 0x20 || c >= 0x80 {
+			return 0, 0, i, false
+		}
+	}
+	return 0, 0, i, false
+}
+
+func scanSimpleJSONNumber(b []byte, i int) (int, bool) {
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	if i >= len(b) {
+		return i, false
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return i, false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return i, false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return i, false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+func rejectDuplicateJSONKeysDecoder(b []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	if err := scanJSONValue(dec); err != nil {
@@ -1352,16 +1669,41 @@ func canonicalHeaders(h http.Header) string {
 	}
 	return b.String()
 }
-func shaText(v string) string  { return shaBytes([]byte(v)) }
-func shaBytes(v []byte) string { s := sha256.Sum256(v); return "sha256:" + hex.EncodeToString(s[:]) }
+func shaText(v string) string {
+	var stack [512]byte
+	if len(v) <= len(stack) {
+		n := copy(stack[:], v)
+		return shaBytes(stack[:n])
+	}
+	return shaBytes([]byte(v))
+}
+func shaBytes(v []byte) string {
+	s := sha256.Sum256(v)
+	var out [71]byte
+	copy(out[:7], "sha256:")
+	hex.Encode(out[7:], s[:])
+	return string(out[:])
+}
 func credentialDigest(v string) string {
+	const domainLen = len(credentialDomain)
+	var stack [512]byte
+	if domainLen+8+len(v) <= len(stack) {
+		copy(stack[:domainLen], credentialDomain)
+		binary.BigEndian.PutUint64(stack[domainLen:domainLen+8], uint64(len(v)))
+		copy(stack[domainLen+8:], v)
+		return shaBytes(stack[:domainLen+8+len(v)])
+	}
 	h := sha256.New()
 	_, _ = h.Write([]byte(credentialDomain))
 	var n [8]byte
 	binary.BigEndian.PutUint64(n[:], uint64(len(v)))
 	_, _ = h.Write(n[:])
 	_, _ = h.Write([]byte(v))
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+	var sum [sha256.Size]byte
+	var out [71]byte
+	copy(out[:7], "sha256:")
+	hex.Encode(out[7:], h.Sum(sum[:0]))
+	return string(out[:])
 }
 func randomBinding() string {
 	var b [24]byte
@@ -1448,32 +1790,71 @@ func retryAfter(global, peer tokenBucket, globalEvery, peerEvery time.Duration) 
 	}
 	return seconds
 }
+func rawQueryHasKey(raw, key string) bool {
+	if raw == "" {
+		return false
+	}
+	if !strings.Contains(raw, "%") && !strings.Contains(raw, "+") {
+		start := 0
+		for i := 0; i <= len(raw); i++ {
+			if i == len(raw) || raw[i] == '&' {
+				part := raw[start:i]
+				if eq := strings.IndexByte(part, '='); eq >= 0 {
+					part = part[:eq]
+				}
+				if part == key {
+					return true
+				}
+				start = i + 1
+			}
+		}
+		return false
+	}
+	q, _ := url.ParseQuery(raw)
+	return q.Has(key)
+}
+
 func hasCredential(r *http.Request) bool {
-	return len(r.Header.Values("Authorization")) > 0 || len(r.Header.Values("Proxy-Authorization")) > 0 || r.URL.Query().Has("access_token") || len(r.Header.Values("Cookie")) > 0
+	return len(r.Header["Authorization"]) > 0 || len(r.Header["Proxy-Authorization"]) > 0 || rawQueryHasKey(r.URL.RawQuery, "access_token") || len(r.Header["Cookie"]) > 0
 }
 
 // extractBearerAndOrg enforces the standard Bearer credential and optional
 // organization header contract without parsing IdP-specific JWT claims.
 // Grant validates the token and returns the authoritative identity bindings.
 func extractBearerAndOrg(r *http.Request, allowOrgless bool) (string, string, error) {
-	if len(r.Header.Values("Authorization")) != 1 || len(r.Header.Values("Proxy-Authorization")) > 0 || len(r.Header.Values("Cookie")) > 0 || r.URL.Query().Has("access_token") || connectionNominates(r.Header, "Authorization") {
+	authVals := r.Header["Authorization"]
+	if len(authVals) != 1 || len(r.Header["Proxy-Authorization"]) > 0 || len(r.Header["Cookie"]) > 0 || rawQueryHasKey(r.URL.RawQuery, "access_token") || connectionNominates(r.Header, "Authorization") {
 		return "", "", errors.New("auth")
 	}
-	auth := r.Header.Get("Authorization")
+	auth := authVals[0]
 	if validateBearerValue(auth) != nil {
 		return "", "", errors.New("auth")
 	}
-	org := r.Header.Get("X-Organization-ID")
-	if (org == "" && (!allowOrgless || len(r.Header.Values("X-Organization-ID")) != 0)) || (org != "" && len(r.Header.Values("X-Organization-ID")) != 1) {
+	orgVals := r.Header["X-Organization-Id"]
+	if len(orgVals) == 0 {
+		if !allowOrgless {
+			return "", "", errors.New("org")
+		}
+		return auth, "", nil
+	}
+	if len(orgVals) != 1 || orgVals[0] == "" {
 		return "", "", errors.New("org")
 	}
-	return auth, org, nil
+	return auth, orgVals[0], nil
 }
 func connectionNominates(h http.Header, name string) bool {
-	for _, v := range h.Values("Connection") {
-		for _, token := range strings.Split(v, ",") {
-			if strings.EqualFold(strings.TrimSpace(token), name) {
-				return true
+	vals := h["Connection"]
+	if len(vals) == 0 {
+		return false
+	}
+	for _, v := range vals {
+		start := 0
+		for i := 0; i <= len(v); i++ {
+			if i == len(v) || v[i] == ',' {
+				if strings.EqualFold(strings.TrimSpace(v[start:i]), name) {
+					return true
+				}
+				start = i + 1
 			}
 		}
 	}
