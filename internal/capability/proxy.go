@@ -1290,6 +1290,10 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		}
 	}
 	req.Header.Set("X-Correlation-ID", randomBinding())
+	if p.backend != nil && !p.backend.IsFresh() {
+		errorJSON(w, http.StatusServiceUnavailable, "not_ready")
+		return http.StatusServiceUnavailable, "not_ready", false
+	}
 	if expiry, ok := r.Context().Value(authorizationExpiryKey{}).(time.Time); ok && !expiry.After(time.Now()) {
 		errorJSON(w, 502, "dependency_unavailable")
 		return 502, "dependency_unavailable", false
@@ -1343,8 +1347,6 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			return 502, "dependency_unavailable", false
 		}
 	}
-	origLen := len(b)
-	bodyMutated := false
 	for _, check := range checks {
 		var err error
 		b, err = check(b, resp.Header, resp.StatusCode)
@@ -1352,9 +1354,6 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			status, code := p.writeDecisionError(w, err)
 			return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden
 		}
-	}
-	if len(checks) > 0 && len(b) != origLen {
-		bodyMutated = true
 	}
 	if p.backend != nil && !p.backend.IsFresh() {
 		errorJSON(w, http.StatusServiceUnavailable, "not_ready")
@@ -1373,7 +1372,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 			continue
 		}
-		if cn == "Etag" && bodyMutated {
+		if cn == "Etag" && len(checks) > 0 {
 			continue
 		}
 		for _, v := range vs {

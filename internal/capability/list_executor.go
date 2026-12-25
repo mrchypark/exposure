@@ -322,7 +322,7 @@ func (p *Proxy) executeTier2Mode2A(
 		if err != nil {
 			return nil, false, 0, decisionError{502, "dependency_unavailable"}
 		}
-		rows, err := p.fetchUpstreamBatch(r.Context(), r, cap, q, headers, env)
+		rows, err := p.fetchUpstreamBatch(r.Context(), r, cap, q, headers, env, snapshot)
 		if err != nil {
 			return nil, false, 0, err
 		}
@@ -429,7 +429,7 @@ func (p *Proxy) executeTier2Mode2B(
 				cancelChunks()
 				return
 			}
-			rows, err := p.fetchUpstreamBatch(chunkCtx, r, cap, q, headers, env)
+			rows, err := p.fetchUpstreamBatch(chunkCtx, r, cap, q, headers, env, snapshot)
 			if err != nil {
 				results[i].err = err
 				cancelChunks()
@@ -469,7 +469,7 @@ func (p *Proxy) executeTier2Mode2B(
 	return merged[skip:end], allEOF, len(merged), nil
 }
 
-func (p *Proxy) fetchUpstreamBatch(ctx context.Context, r *http.Request, cap capability, query string, headers http.Header, env *recordScopeEnvelope) ([]any, error) {
+func (p *Proxy) fetchUpstreamBatch(ctx context.Context, r *http.Request, cap capability, query string, headers http.Header, env *recordScopeEnvelope, snapshot *pdpbackend.ScopeSnapshot) ([]any, error) {
 	u := *p.origin
 	u.Path = r.URL.Path
 	u.RawPath = r.URL.RawPath
@@ -485,8 +485,8 @@ func (p *Proxy) fetchUpstreamBatch(ctx context.Context, r *http.Request, cap cap
 		req.Header.Set("Authorization", r.Header.Get("Authorization"))
 	}
 	req.Header.Set("X-Correlation-ID", randomBinding())
-	if expiry, ok := ctx.Value(authorizationExpiryKey{}).(time.Time); ok && !expiry.After(time.Now()) {
-		return nil, decisionError{502, "dependency_unavailable"}
+	if err := checkAuthFreshness(ctx, p.backend, snapshot); err != nil {
+		return nil, err
 	}
 	resp, err := p.http.Do(req)
 	if err != nil {
@@ -824,6 +824,9 @@ func (p *Proxy) enforceResponseExpansion(
 		if err != nil {
 			return nil, err
 		}
+		if err := checkAuthFreshness(ctx, p.backend, snapshot); err != nil {
+			return nil, err
+		}
 		return redacted, nil
 	}
 
@@ -831,6 +834,9 @@ func (p *Proxy) enforceResponseExpansion(
 		if !ok {
 			return nil, decisionError{403, "forbidden"}
 		}
+	}
+	if err := checkAuthFreshness(ctx, p.backend, snapshot); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
