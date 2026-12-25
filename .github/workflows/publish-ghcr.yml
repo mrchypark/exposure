@@ -39,7 +39,8 @@ jobs:
         run: |
           set -eu
           tag=$RELEASE_TAG
-          [ ${#tag} -le 128 ] || { echo "Release tag exceeds Docker's 128-character tag limit" >&2; exit 1; }
+          full_tag="${tag}${TAG_SUFFIX}"
+          [ ${#full_tag} -le 128 ] || { echo "Release image tag exceeds Docker's 128-character tag limit" >&2; exit 1; }
           printf '%s\n' "$tag" | awk '
             {
               t = $0
@@ -83,8 +84,8 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ env.IMAGE_TAG }}
             org.opencontainers.image.revision=${{ env.SOURCE_REVISION }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
 
       - name: Verify published image and public package
         env:

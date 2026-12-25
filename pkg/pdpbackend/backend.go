@@ -48,7 +48,6 @@ type Backend interface {
 
 	// In-process fast-path hooks. External backends return ErrUnsupported.
 	ResolveRecordScope(ctx context.Context, auth, org, providerID, capabilityID string, capabilityVersion uint64) (*ScopeSnapshot, error)
-	VerifyResponseReferences(ctx context.Context, auth, org string, evidence []byte) (allowed []bool, allAllowed bool, err error)
 	IsFresh() bool
 
 	Close() error

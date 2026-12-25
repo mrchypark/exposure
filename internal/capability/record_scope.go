@@ -173,10 +173,21 @@ func validateRecordScope(c capability) error {
 		if !strings.HasPrefix(env.RecordsPointer, "/") || !rootField(strings.TrimPrefix(env.RecordsPointer, "/")) {
 			return errors.New("invalid response envelope recordsPointer")
 		}
+		if p.Pagination == nil || p.Pagination.PageParameter == "" || p.Pagination.PageSizeParameter == "" {
+			return errors.New("response envelope requires pagination page and pageSize parameters")
+		}
+		if c.ResponseAuthorization != nil && c.ResponseAuthorization.RecordsPointer != "" && c.ResponseAuthorization.RecordsPointer != env.RecordsPointer {
+			return errors.New("response envelope recordsPointer must match responseAuthorization recordsPointer")
+		}
+		seenEnv := map[string]bool{strings.TrimPrefix(env.RecordsPointer, "/"): true}
 		for _, f := range []string{env.TotalItemsField, env.TotalPagesField, env.PageField, env.PerPageField} {
-			if f != "" && !rootField(f) {
+			if f == "" {
+				continue
+			}
+			if !rootField(f) || seenEnv[f] {
 				return errors.New("invalid response envelope field")
 			}
+			seenEnv[f] = true
 		}
 	}
 	foundFilter, foundSort := false, p.SortParameter == ""

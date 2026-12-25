@@ -243,18 +243,33 @@ func loadInProcessConfig() (InProcessConfig, error) {
 	if err := validateSinkURL(ep); err != nil {
 		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_ENDPOINT: %w", err)
 	}
+	allowInsecureRaw := strings.TrimSpace(os.Getenv("EXPOSURE_GRANT_PARTITION_ALLOW_INSECURE_HTTP"))
+	allowInsecure := false
+	switch allowInsecureRaw {
+	case "", "false":
+	case "true":
+		allowInsecure = true
+	default:
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_ALLOW_INSECURE_HTTP must be true or false")
+	}
 	cfg := InProcessConfig{
 		PartitionEndpoint:  ep,
 		DataDir:            strings.TrimSpace(os.Getenv("EXPOSURE_GRANT_PARTITION_DATA_DIR")),
 		RefreshInterval:    5 * time.Second,
 		LongPollWait:       10 * time.Second,
 		MaxStaleness:       30 * time.Second,
-		AllowInsecureHTTP:  os.Getenv("EXPOSURE_GRANT_PARTITION_ALLOW_INSECURE_HTTP") == "true",
+		AllowInsecureHTTP:  allowInsecure,
 		JWKSURL:            strings.TrimSpace(os.Getenv("EXPOSURE_JWT_JWKS_URL")),
 		JWTIssuer:          strings.TrimSpace(os.Getenv("EXPOSURE_JWT_ISSUER")),
 		JWTAudience:        strings.TrimSpace(os.Getenv("EXPOSURE_JWT_AUDIENCE")),
 		JWTClientID:        strings.TrimSpace(os.Getenv("EXPOSURE_JWT_CLIENT_ID")),
 		JWKSCacheTTLSecond: 300,
+	}
+	if u, err := url.Parse(ep); err == nil && u.Scheme != "https" {
+		ip := net.ParseIP(u.Hostname())
+		if (ip == nil || !ip.IsLoopback()) && !cfg.AllowInsecureHTTP {
+			return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_ENDPOINT requires https unless targeting literal loopback or EXPOSURE_GRANT_PARTITION_ALLOW_INSECURE_HTTP=true")
+		}
 	}
 	tokEnv := os.Getenv("EXPOSURE_GRANT_PARTITION_TOKEN")
 	tokFile := os.Getenv("EXPOSURE_GRANT_PARTITION_TOKEN_FILE")
@@ -292,8 +307,11 @@ func loadInProcessConfig() (InProcessConfig, error) {
 			*item.target = d
 		}
 	}
-	if cfg.MaxStaleness <= 0 {
-		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_MAX_STALENESS must be positive")
+	if cfg.RefreshInterval <= 0 {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_REFRESH_INTERVAL must be positive")
+	}
+	if cfg.MaxStaleness <= 0 || cfg.MaxStaleness > 24*time.Hour {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_MAX_STALENESS must be between 1ns and 24h")
 	}
 	if cfg.RefreshInterval+cfg.LongPollWait >= cfg.MaxStaleness {
 		return InProcessConfig{}, fmt.Errorf("partition refreshInterval + longPollWait must be less than maxStaleness")
@@ -307,6 +325,12 @@ func loadInProcessConfig() (InProcessConfig, error) {
 	}
 	if err := validateSinkURL(cfg.JWKSURL); err != nil {
 		return InProcessConfig{}, fmt.Errorf("EXPOSURE_JWT_JWKS_URL: %w", err)
+	}
+	if u, err := url.Parse(cfg.JWKSURL); err == nil && u.Scheme != "https" {
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return InProcessConfig{}, fmt.Errorf("EXPOSURE_JWT_JWKS_URL requires https unless targeting literal loopback")
+		}
 	}
 	if cfg.JWTIssuer == "" {
 		return InProcessConfig{}, fmt.Errorf("EXPOSURE_JWT_ISSUER is required for in-process PDP mode")

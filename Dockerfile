@@ -21,7 +21,9 @@ WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd/exposure-inprocess/go.mod cmd/exposure-inprocess/go.sum ./cmd/exposure-inprocess/
 RUN cd /src/cmd/exposure-inprocess && go mod download
-COPY . .
+COPY cmd/exposure-inprocess ./cmd/exposure-inprocess
+COPY internal ./internal
+COPY pkg ./pkg
 RUN cd /src/cmd/exposure-inprocess && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags='-s -w' -o /out/exposure-inprocess .
 
 FROM gcr.io/distroless/static-debian12:nonroot AS inprocess

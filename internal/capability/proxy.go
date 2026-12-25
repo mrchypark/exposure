@@ -1237,8 +1237,8 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		return nil
 	}
 	if cap.RecordScope != nil && d.RecordScope != nil {
-		if p.backend != nil {
-			if snap, snapErr := p.backend.ResolveRecordScope(ctx, auth, org, p.cfg.ProviderID, cap.CapabilityID, cap.Version); snapErr == nil && snap != nil && listState != nil {
+		if p.backend != nil && listState != nil && (d.RecordScope.Overflow || proof != nil) {
+			if snap, snapErr := p.backend.ResolveRecordScope(ctx, auth, org, p.cfg.ProviderID, cap.CapabilityID, cap.Version); snapErr == nil && snap != nil {
 				listState.snapshot = snap
 			}
 		}
@@ -1343,6 +1343,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			return 502, "dependency_unavailable", false
 		}
 	}
+	origLen := len(b)
+	bodyMutated := false
 	for _, check := range checks {
 		var err error
 		b, err = check(b, resp.Header, resp.StatusCode)
@@ -1351,16 +1353,31 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden
 		}
 	}
+	if len(checks) > 0 && len(b) != origLen {
+		bodyMutated = true
+	}
+	if p.backend != nil && !p.backend.IsFresh() {
+		errorJSON(w, http.StatusServiceUnavailable, "not_ready")
+		return http.StatusServiceUnavailable, "not_ready", false
+	}
 	allowed := map[string]bool{}
 	for _, n := range cap.Response.ForwardHeaders {
 		allowed[http.CanonicalHeaderKey(n)] = true
 	}
 	for n, vs := range resp.Header {
 		cn := http.CanonicalHeaderKey(n)
-		if allowed[cn] && (cn == "Content-Length" || !forbiddenHeader(cn)) && !strings.HasPrefix(strings.ToLower(cn), "x-forwarded-") {
-			for _, v := range vs {
-				w.Header().Add(cn, v)
-			}
+		if !allowed[cn] || (cn != "Content-Length" && forbiddenHeader(cn)) || strings.HasPrefix(strings.ToLower(cn), "x-forwarded-") {
+			continue
+		}
+		if cn == "Content-Length" && len(checks) > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(b)))
+			continue
+		}
+		if cn == "Etag" && bodyMutated {
+			continue
+		}
+		for _, v := range vs {
+			w.Header().Add(cn, v)
 		}
 	}
 	if cap.AccessMode == "authorized" || cap.AccessMode == "public_authn" {

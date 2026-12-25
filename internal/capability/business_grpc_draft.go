@@ -274,6 +274,9 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	if d.proxy == nil || (d.proxy.learner == nil && d.proxy.backend == nil) || d.upstream == nil || d.maxBytes <= 0 || d.sem == nil {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
+	if d.proxy.backend != nil && !d.proxy.backend.IsFresh() {
+		return status.Error(codes.Unavailable, "unavailable")
+	}
 	evSink := d.proxy.sink.Load()
 	var (
 		start       time.Time

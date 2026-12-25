@@ -13,7 +13,29 @@ import (
 	"github.com/mrchypark/exposure/pkg/exposure"
 	"github.com/mrchypark/exposure/pkg/pdpbackend"
 	"github.com/mrchypark/grant/pkg/pdp"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+func pdpErrorToGRPC(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch pdp.ErrorStatus(err) {
+	case http.StatusUnauthorized:
+		return status.Error(codes.Unauthenticated, "unauthorized")
+	case http.StatusForbidden:
+		return status.Error(codes.PermissionDenied, "forbidden")
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return status.Error(codes.InvalidArgument, "invalid argument")
+	case http.StatusPreconditionFailed, http.StatusConflict:
+		return status.Error(codes.FailedPrecondition, "precondition failed")
+	case http.StatusGatewayTimeout:
+		return status.Error(codes.DeadlineExceeded, "timeout")
+	default:
+		return status.Error(codes.Unavailable, "unavailable")
+	}
+}
 
 type inProcessBackend struct {
 	learner      *pdp.Learner
@@ -132,11 +154,11 @@ func (b *inProcessBackend) GRPCCatalog(ctx context.Context, providerID string) (
 func (b *inProcessBackend) DecideGRPC(ctx context.Context, evidence []byte, auth, org string) ([]byte, error) {
 	var in pdp.GRPCDecisionInput
 	if err := json.Unmarshal(evidence, &in); err != nil {
-		return nil, err
+		return nil, status.Error(codes.InvalidArgument, "invalid evidence")
 	}
 	dec, err := b.pdp.DecideGRPCCapability(ctx, auth, org, in)
 	if err != nil {
-		return nil, err
+		return nil, pdpErrorToGRPC(err)
 	}
 	return json.Marshal(dec)
 }
@@ -178,14 +200,14 @@ func (b *inProcessBackend) BatchCheckProviderUser(ctx context.Context, providerI
 	}
 	res, err := b.pdp.UserBatchCheck(ctx, auth, org, providerID, mapped)
 	if err != nil {
-		return nil, err
+		return nil, pdpErrorToGRPC(err)
 	}
 	return json.Marshal(res)
 }
 
 func (b *inProcessBackend) ResolveRecordScope(ctx context.Context, auth, org, providerID, capabilityID string, capabilityVersion uint64) (*pdpbackend.ScopeSnapshot, error) {
 	snap, err := b.pdp.ResolveRecordScope(ctx, auth, org, providerID, capabilityID, capabilityVersion)
-	if err != nil {
+	if err != nil || snap == nil {
 		return nil, err
 	}
 	return &pdpbackend.ScopeSnapshot{
@@ -195,14 +217,6 @@ func (b *inProcessBackend) ResolveRecordScope(ctx context.Context, auth, org, pr
 		SortedIDs:          snap.SortedIDs(),
 		Contains:           snap.Contains,
 	}, nil
-}
-
-func (b *inProcessBackend) VerifyResponseReferences(ctx context.Context, auth, org string, evidence []byte) ([]bool, bool, error) {
-	var in pdp.HTTPDecisionInput
-	if err := json.Unmarshal(evidence, &in); err != nil {
-		return nil, false, err
-	}
-	return b.pdp.VerifyResponseReferences(ctx, auth, org, in)
 }
 
 func (b *inProcessBackend) IsFresh() bool {

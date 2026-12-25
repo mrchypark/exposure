@@ -14,22 +14,41 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mrchypark/exposure/pkg/pdpbackend"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
-	tier2MaxScanRows    = 2000
-	tier2MaxBatches     = 10
-	tier2MinBatchSize   = 100
-	tier2MaxBatchSize   = 500
-	tier2ChunkSize      = 200
-	tier2MaxChunks      = 10
-	tier2ChunkConc      = 4
-	tier2MaxMode2BSlice = 200
-	defaultListPage     = 1
-	defaultListPerPage  = 30
+	tier2MaxScanRows     = 2000
+	tier2MaxBatches      = 10
+	tier2MinBatchSize    = 100
+	tier2MaxBatchSize    = 500
+	tier2ChunkSize       = 200
+	tier2MaxChunks       = 10
+	tier2ChunkConc       = 4
+	tier2MaxMode2BSlice  = 200
+	maxListPerPage       = 500
+	maxBatchCheckChunk   = 500
+	defaultListPage      = 1
+	defaultListPerPage   = 30
 )
+
+func checkAuthFreshness(ctx context.Context, backend pdpbackend.Backend, snapshot *pdpbackend.ScopeSnapshot) error {
+	if backend != nil && !backend.IsFresh() {
+		return decisionError{http.StatusServiceUnavailable, "not_ready"}
+	}
+	now := time.Now()
+	if expiry, ok := ctx.Value(authorizationExpiryKey{}).(time.Time); ok && !expiry.After(now) {
+		return decisionError{502, "dependency_unavailable"}
+	}
+	if snapshot != nil && !snapshot.NextWindowBoundary.IsZero() && !now.Before(snapshot.NextWindowBoundary) {
+		return decisionError{502, "dependency_unavailable"}
+	}
+	return nil
+}
 
 type listPageRequest struct {
 	page    int
@@ -146,7 +165,7 @@ func (p *Proxy) executeTier2List(
 	expansions expansionTree,
 ) (int, string, bool) {
 	policy := cap.RecordScope
-	if policy == nil || policy.ResponseEnvelope == nil {
+	if policy == nil || policy.ResponseEnvelope == nil || policy.Pagination == nil || policy.Pagination.PageParameter == "" || policy.Pagination.PageSizeParameter == "" {
 		errorJSON(w, 502, "dependency_unavailable")
 		return 502, "dependency_unavailable", false
 	}
@@ -157,6 +176,10 @@ func (p *Proxy) executeTier2List(
 		return 502, "dependency_unavailable", false
 	}
 	pageReq := parseListPageRequest(r.URL.RawQuery, policy)
+	if pageReq.page <= 0 || pageReq.perPage <= 0 || pageReq.perPage > maxListPerPage || (pageReq.page-1) > (math.MaxInt-pageReq.perPage)/pageReq.perPage {
+		errorJSON(w, 422, "invalid_request")
+		return 422, "invalid_request", false
+	}
 	values, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		errorJSON(w, 422, "invalid_request")
@@ -179,8 +202,8 @@ func (p *Proxy) executeTier2List(
 	)
 
 	// Mode 2B: In-process bounded chunked pushdown + k-way merge when single-tenant
-	// (no tenantField), 250 < N <= 2000, and requested window <= 200.
-	if snapshot != nil && tenantField == "" && len(snapshot.SortedIDs) <= tier2ChunkSize*tier2MaxChunks && pageReq.page*pageReq.perPage <= tier2MaxMode2BSlice {
+	// (no tenantField), non-container snapshot, 0 < N <= 2000, and requested window <= 200.
+	if snapshot != nil && !snapshot.ContainerAllowed && len(snapshot.SortedIDs) > 0 && tenantField == "" && len(snapshot.SortedIDs) <= tier2ChunkSize*tier2MaxChunks && pageReq.page <= tier2MaxMode2BSlice/pageReq.perPage {
 		var execErr error
 		matched, totalKnown, totalItems, execErr = p.executeTier2Mode2B(r, cap, headers, clientFilter, grammar, snapshot, pageReq, values)
 		if execErr != nil {
@@ -195,12 +218,6 @@ func (p *Proxy) executeTier2List(
 			status, code := p.writeDecisionError(w, execErr)
 			return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden
 		}
-	}
-
-	// Freshness re-check before flushing assembled response in in-process mode.
-	if p.backend != nil && !p.backend.IsFresh() {
-		errorJSON(w, http.StatusServiceUnavailable, "not_ready")
-		return http.StatusServiceUnavailable, "not_ready", false
 	}
 
 	if !totalKnown && policy.Pagination != nil && policy.Pagination.TotalOverflowMode == "strict" {
@@ -221,6 +238,12 @@ func (p *Proxy) executeTier2List(
 			status, code := p.writeDecisionError(w, err)
 			return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden
 		}
+	}
+
+	// Final freshness and authorization-expiry re-check immediately before flushing.
+	if err := checkAuthFreshness(r.Context(), p.backend, snapshot); err != nil {
+		status, code := p.writeDecisionError(w, err)
+		return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -272,8 +295,12 @@ func (p *Proxy) executeTier2Mode2A(
 	skipCount := (pageReq.page - 1) * pageReq.perPage
 	wantEnd := skipCount + pageReq.perPage
 
+	initCap := pageReq.perPage
+	if initCap > tier2MaxBatchSize {
+		initCap = tier2MaxBatchSize
+	}
 	var (
-		collected    = make([]any, 0, pageReq.perPage)
+		collected    = make([]any, 0, initCap)
 		totalMatched = 0
 		scannedRows  = 0
 		reachedEOF   = false
@@ -319,10 +346,6 @@ func (p *Proxy) executeTier2Mode2A(
 			reachedEOF = true
 			break
 		}
-		// Stop once we have the requested page AND exceeded scan budget.
-		if len(collected) >= pageReq.perPage && scannedRows >= tier2MaxScanRows {
-			break
-		}
 		if scannedRows >= tier2MaxScanRows {
 			break
 		}
@@ -365,6 +388,11 @@ func (p *Proxy) executeTier2Mode2B(
 	sortVal := ""
 	if policy.SortParameter != "" {
 		sortVal = origValues.Get(policy.SortParameter)
+		if sortVal == "" {
+			sortVal = policy.RowKey
+		} else if !sortIncludesField(sortVal, policy.RowKey) {
+			sortVal = sortVal + "," + policy.RowKey
+		}
 	}
 
 	type chunkRes struct {
@@ -373,28 +401,38 @@ func (p *Proxy) executeTier2Mode2B(
 		err  error
 	}
 	results := make([]chunkRes, len(chunks))
+	chunkCtx, cancelChunks := context.WithCancel(r.Context())
+	defer cancelChunks()
 	sem := make(chan struct{}, tier2ChunkConc)
 	var wg sync.WaitGroup
 	for idx, ch := range chunks {
 		wg.Add(1)
 		go func(i int, chunkIDs []string) {
 			defer wg.Done()
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-chunkCtx.Done():
+				results[i].err = decisionError{502, "dependency_unavailable"}
+				return
+			}
 			defer func() { <-sem }()
 			scoped := grammar.RenderIDs(policy.RowKey, chunkIDs)
 			combined := grammar.CombineAnd(scoped, clientFilter)
 			if uint64(len(combined)) > policy.MaxFilterBytes {
 				results[i].err = decisionError{502, "dependency_unavailable"}
+				cancelChunks()
 				return
 			}
 			q, err := buildBatchQuery(r.URL.RawQuery, policy, combined, sortVal, 1, perChunkLimit)
 			if err != nil {
 				results[i].err = decisionError{502, "dependency_unavailable"}
+				cancelChunks()
 				return
 			}
-			rows, err := p.fetchUpstreamBatch(r.Context(), r, cap, q, headers, env)
+			rows, err := p.fetchUpstreamBatch(chunkCtx, r, cap, q, headers, env)
 			if err != nil {
 				results[i].err = err
+				cancelChunks()
 				return
 			}
 			results[i].rows = rows
@@ -447,6 +485,9 @@ func (p *Proxy) fetchUpstreamBatch(ctx context.Context, r *http.Request, cap cap
 		req.Header.Set("Authorization", r.Header.Get("Authorization"))
 	}
 	req.Header.Set("X-Correlation-ID", randomBinding())
+	if expiry, ok := ctx.Value(authorizationExpiryKey{}).(time.Time); ok && !expiry.After(time.Now()) {
+		return nil, decisionError{502, "dependency_unavailable"}
+	}
 	resp, err := p.http.Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -564,6 +605,25 @@ func (p *Proxy) runUserBatchChecks(ctx context.Context, checks []uniqueResponseC
 	if len(checks) == 0 {
 		return nil, nil
 	}
+	if len(checks) > maxBatchCheckChunk {
+		out := make([]bool, len(checks))
+		for start := 0; start < len(checks); start += maxBatchCheckChunk {
+			end := start + maxBatchCheckChunk
+			if end > len(checks) {
+				end = len(checks)
+			}
+			part, err := p.runUserBatchChecksChunk(ctx, checks[start:end], auth, org)
+			if err != nil {
+				return nil, err
+			}
+			copy(out[start:end], part)
+		}
+		return out, nil
+	}
+	return p.runUserBatchChecksChunk(ctx, checks, auth, org)
+}
+
+func (p *Proxy) runUserBatchChecksChunk(ctx context.Context, checks []uniqueResponseCheck, auth, org string) ([]bool, error) {
 	type batchReqResource struct {
 		Provider string `json:"provider"`
 		Type     string `json:"type"`
@@ -606,6 +666,14 @@ func (p *Proxy) runUserBatchChecks(ctx context.Context, checks []uniqueResponseC
 		var de decisionError
 		if errors.As(err, &de) {
 			return nil, de
+		}
+		switch status.Code(err) {
+		case codes.Unauthenticated:
+			return nil, decisionError{401, "unauthorized"}
+		case codes.PermissionDenied:
+			return nil, decisionError{403, "forbidden"}
+		case codes.DeadlineExceeded:
+			return nil, decisionError{504, "dependency_timeout"}
 		}
 		return nil, decisionError{502, "dependency_unavailable"}
 	}
@@ -668,9 +736,9 @@ func (p *Proxy) httpBatchCheckProviderUser(ctx context.Context, wire []byte, aut
 	return raw, nil
 }
 
-// enforceResponseExpansion verifies expanded response references using either
-// in-process VerifyResponseReferences or sidecar BatchCheckProviderUser (for
-// omit mode), returning the (optionally redacted) response bytes.
+// enforceResponseExpansion verifies expanded response references using in-process
+// ScopeSnapshot + BatchCheckProviderUser (or sidecar BatchCheckProviderUser),
+// returning the (optionally redacted) response bytes.
 func (p *Proxy) enforceResponseExpansion(
 	ctx context.Context,
 	r *http.Request,
@@ -683,6 +751,9 @@ func (p *Proxy) enforceResponseExpansion(
 	verifiedOrg string,
 	snapshot *pdpbackend.ScopeSnapshot,
 ) ([]byte, error) {
+	if err := checkAuthFreshness(ctx, p.backend, snapshot); err != nil {
+		return nil, err
+	}
 	refs, err := collectResponseReferences(c, cap, tree, data, rootID)
 	if err != nil {
 		return nil, decisionError{502, "dependency_unavailable"}
@@ -799,7 +870,9 @@ func buildBatchQuery(rawQuery string, p *recordScopePolicy, filterExpr, sortExpr
 
 func sortIncludesField(sortExpr, field string) bool {
 	for _, part := range strings.Split(sortExpr, ",") {
-		part = strings.TrimPrefix(strings.TrimPrefix(part, "+"), "-")
+		if strings.HasPrefix(part, "+") || strings.HasPrefix(part, "-") {
+			part = part[1:]
+		}
 		if part == field {
 			return true
 		}
@@ -838,8 +911,14 @@ func parseSortSpec(sortExpr, rowKey string) []sortTerm {
 func compareRecords(a, b any, terms []sortTerm) int {
 	ma, oka := a.(map[string]any)
 	mb, okb := b.(map[string]any)
-	if !oka || !okb {
+	if !oka && !okb {
 		return 0
+	}
+	if !oka {
+		return -1
+	}
+	if !okb {
+		return 1
 	}
 	for _, t := range terms {
 		cmp := compareJSONValues(ma[t.field], mb[t.field])
@@ -870,6 +949,17 @@ func compareJSONValues(a, b any) int {
 		}
 	case json.Number:
 		if vb, ok := b.(json.Number); ok {
+			if ia, ea := va.Int64(); ea == nil {
+				if ib, eb := vb.Int64(); eb == nil {
+					if ia < ib {
+						return -1
+					}
+					if ia > ib {
+						return 1
+					}
+					return 0
+				}
+			}
 			fa, ea := va.Float64()
 			fb, eb := vb.Float64()
 			if ea == nil && eb == nil && !math.IsNaN(fa) && !math.IsNaN(fb) {

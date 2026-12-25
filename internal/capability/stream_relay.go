@@ -135,6 +135,12 @@ func (s *streamPilot) server() *grpc.Server {
 }
 
 func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
+	if s.proxy == nil || (s.proxy.learner == nil && s.proxy.backend == nil) {
+		return status.Error(codes.Unavailable, "unavailable")
+	}
+	if s.proxy.backend != nil && !s.proxy.backend.IsFresh() {
+		return status.Error(codes.Unavailable, "unavailable")
+	}
 	deadline, ok := stream.Context().Deadline()
 	now := time.Now()
 	if !ok || !deadline.After(now) || deadline.Sub(now) > 3*time.Second {
