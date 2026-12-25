@@ -74,7 +74,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify published image and private package
+      - name: Verify published image and public package
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ghcr.io/${{ github.repository }}
@@ -91,7 +91,7 @@ jobs:
           printf '%s\n' "$image_inspect" | grep -q 'linux/amd64'
           printf '%s\n' "$image_inspect" | grep -q 'linux/arm64'
           visibility="$(gh api "users/$PACKAGE_OWNER/packages/container/$PACKAGE_NAME" --jq .visibility)"
-          test "$visibility" = private
+          test "$visibility" = public
           {
             echo '## GHCR publication verified'
             echo
