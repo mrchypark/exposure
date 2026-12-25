@@ -3,17 +3,15 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mrchypark/exposure/internal/contracts"
 )
-
-var dnsLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 
 type Config struct {
 	ListenAddr, LearnerURL                                                                        string
@@ -321,32 +319,6 @@ func loadSinkConfig() (SinkConfig, error) {
 	return sc, nil
 }
 
-func validateSinkURL(raw string) error {
-	if raw == "" || strings.Contains(raw, "#") || strings.IndexFunc(raw, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
-		return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
-		return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
-	}
-	origin := u.Scheme + "://" + u.Host
-	if err := validateFixedOrigin(origin); err != nil {
-		return err
-	}
-	if raw != origin+u.Path {
-		return fmt.Errorf("must use a canonical URL spelling")
-	}
-	if strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "//") || strings.IndexFunc(u.Path, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
-		return fmt.Errorf("must use a clean path")
-	}
-	for _, seg := range strings.Split(u.Path, "/") {
-		if seg == "." || seg == ".." {
-			return fmt.Errorf("must not contain dot path segments")
-		}
-	}
-	return nil
-}
-
 func (c ProxyConfig) ValidateUpstreamAuthorization() error {
 	if c.AuthorizationMode == "service-token" {
 		if c.UpstreamToken == "" || strings.IndexFunc(c.UpstreamToken, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
@@ -358,43 +330,170 @@ func (c ProxyConfig) ValidateUpstreamAuthorization() error {
 	return nil
 }
 
-func validateFixedOrigin(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil || raw == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Path != "" || u.RawPath != "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
-		return fmt.Errorf("must be a canonical fixed HTTP(S) origin without credentials, path, query, or fragment")
+func isDNSLabel(s string) bool {
+	n := len(s)
+	if n == 0 || n > 63 {
+		return false
 	}
-	port := u.Port()
-	if port != "" {
-		n, err := strconv.Atoi(port)
-		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
-			return fmt.Errorf("must use a canonical port between 1 and 65535")
+	for i := 0; i < n; i++ {
+		c := s[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if isAlnum {
+			continue
+		}
+		if c == '-' && i > 0 && i < n-1 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isCanonicalDNS(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	start := 0
+	var lastLabel string
+	for i := 0; i <= len(host); i++ {
+		if i == len(host) || host[i] == '.' {
+			label := host[start:i]
+			if !isDNSLabel(label) {
+				return false
+			}
+			lastLabel = label
+			start = i + 1
 		}
 	}
-	host := u.Hostname()
-	if ip := net.ParseIP(host); ip != nil {
-		if host != ip.String() {
+	// Reject all-numeric final labels (RFC 3696 §2) so octal, shorthand,
+	// leading-zero, or integer IPv4 spellings cannot bypass IP canonicalization.
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] >= 'a' && lastLabel[i] <= 'z' {
+			return true
+		}
+	}
+	return false
+}
+
+func validateFixedOrigin(raw string) error {
+	var rest string
+	if strings.HasPrefix(raw, "https://") {
+		rest = raw[8:]
+	} else if strings.HasPrefix(raw, "http://") {
+		rest = raw[7:]
+	} else {
+		return fmt.Errorf("must be a canonical fixed HTTP(S) origin without credentials, path, query, or fragment")
+	}
+	if rest == "" {
+		return fmt.Errorf("must be a canonical fixed HTTP(S) origin without credentials, path, query, or fragment")
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '?' || c == '#' || c == '@' || c == '\\' {
+			return fmt.Errorf("must be a canonical fixed HTTP(S) origin without credentials, path, query, or fragment")
+		}
+	}
+	var host, port string
+	if rest[0] == '[' {
+		end := strings.IndexByte(rest, ']')
+		if end < 2 {
+			return fmt.Errorf("must be a canonical fixed HTTP(S) origin without credentials, path, query, or fragment")
+		}
+		host = rest[1:end]
+		after := rest[end+1:]
+		if after != "" {
+			if after[0] != ':' || len(after) == 1 {
+				return fmt.Errorf("must be a canonical fixed HTTP(S) origin without credentials, path, query, or fragment")
+			}
+			port = after[1:]
+		}
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || host != addr.String() {
 			return fmt.Errorf("must use canonical IP spelling")
 		}
 	} else {
-		labels := strings.Split(host, ".")
-		if len(host) > 253 {
-			return fmt.Errorf("hostname is too long")
-		}
-		for _, label := range labels {
-			if !dnsLabel.MatchString(label) {
-				return fmt.Errorf("must use a canonical lowercase DNS hostname")
+		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+			host = rest[:colon]
+			port = rest[colon+1:]
+			if host == "" || port == "" || strings.IndexByte(port, ':') >= 0 {
+				return fmt.Errorf("must be a canonical fixed HTTP(S) origin without credentials, path, query, or fragment")
 			}
+		} else {
+			host = rest
 		}
-	}
-	canonicalHost := host
-	if strings.Contains(host, ":") {
-		canonicalHost = "[" + host + "]"
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if !addr.Is4() || host != addr.String() {
+				return fmt.Errorf("must use canonical IP spelling")
+			}
+		} else if !isCanonicalDNS(host) {
+			return fmt.Errorf("must use a canonical lowercase DNS hostname")
+		}
 	}
 	if port != "" {
-		canonicalHost = net.JoinHostPort(host, port)
+		if len(port) > 5 || port[0] == '0' {
+			return fmt.Errorf("must use a canonical port between 1 and 65535")
+		}
+		n := 0
+		for i := 0; i < len(port); i++ {
+			c := port[i]
+			if c < '0' || c > '9' {
+				return fmt.Errorf("must use a canonical port between 1 and 65535")
+			}
+			n = n*10 + int(c-'0')
+		}
+		if n < 1 || n > 65535 {
+			return fmt.Errorf("must use a canonical port between 1 and 65535")
+		}
 	}
-	if raw != u.Scheme+"://"+canonicalHost {
-		return fmt.Errorf("must use a canonical fixed origin")
+	return nil
+}
+
+func validateSinkURL(raw string) error {
+	var schemeLen int
+	if strings.HasPrefix(raw, "https://") {
+		schemeLen = 8
+	} else if strings.HasPrefix(raw, "http://") {
+		schemeLen = 7
+	} else {
+		return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
+	}
+	for i := schemeLen; i < len(raw); i++ {
+		c := raw[i]
+		if c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == '@' || c == '\\' || c == '%' ||
+			c == '"' || c == '<' || c == '>' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`' {
+			return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
+		}
+	}
+	rest := raw[schemeLen:]
+	slash := strings.IndexByte(rest, '/')
+	origin := raw
+	path := ""
+	if slash >= 0 {
+		origin = raw[:schemeLen+slash]
+		path = rest[slash:]
+	}
+	if err := validateFixedOrigin(origin); err != nil {
+		return err
+	}
+	if path != "" {
+		if len(path) > 1 && path[len(path)-1] == '/' {
+			return fmt.Errorf("must use a clean path without trailing slash")
+		}
+		for i := 0; i < len(path); i++ {
+			if path[i] == '[' || path[i] == ']' {
+				return fmt.Errorf("must use a clean path")
+			}
+		}
+		segStart := 1
+		for i := 1; i <= len(path); i++ {
+			if i == len(path) || path[i] == '/' {
+				seg := path[segStart:i]
+				if (seg == "" && len(path) > 1) || seg == "." || seg == ".." {
+					return fmt.Errorf("must use a clean path without dot segments")
+				}
+				segStart = i + 1
+			}
+		}
 	}
 	return nil
 }

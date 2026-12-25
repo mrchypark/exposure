@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/cyberphone/json-canonicalization/go/src/webpki.org/jsoncanonicalizer"
 )
@@ -44,21 +43,33 @@ func Digest(value any) (string, error) {
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
-func IsDigest(value string) bool {
-	if len(value) != 71 || !strings.HasPrefix(value, "sha256:") {
-		return false
+var lowerHexTable = func() [256]bool {
+	var t [256]bool
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = true
 	}
-	_, err := hex.DecodeString(value[7:])
-	return err == nil && value == strings.ToLower(value)
+	for c := byte('a'); c <= 'f'; c++ {
+		t[c] = true
+	}
+	return t
+}()
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !lowerHexTable[s[i]] {
+			return false
+		}
+	}
+	return true
+}
+
+func IsDigest(value string) bool {
+	return len(value) == 71 && value[:7] == "sha256:" && isLowerHex(value[7:])
 }
 
 // IsPrincipalDigest validates Grant's domain-separated principal identity
 // digest. Unlike content and artifact digests, this wire field is exactly the
 // lowercase SHA-256 hex output without a "sha256:" prefix.
 func IsPrincipalDigest(value string) bool {
-	if len(value) != 64 || value != strings.ToLower(value) {
-		return false
-	}
-	_, err := hex.DecodeString(value)
-	return err == nil
+	return len(value) == 64 && isLowerHex(value)
 }

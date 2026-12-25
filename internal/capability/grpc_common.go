@@ -249,33 +249,128 @@ func skipJSONWS(b []byte, i int) int {
 	return i
 }
 
-// scanSimpleJSONString scans a JSON string starting at b[i] == '"'.
-// If it contains no backslash escape, it returns the unescaped slice directly
-// with hasEscape=false (zero allocation). Otherwise it sets hasEscape=true so
+// scanSimpleJSONBytes scans a JSON string starting at b[i] == '"'.
+// If it contains no backslash escape, it returns the unescaped subslice b[start:i]
+// directly with zero heap allocations. Otherwise it sets hasEscape=true so
 // callers can fall back to encoding/json for full escape handling.
-func scanSimpleJSONString(b []byte, i int) (val string, next int, hasEscape bool, ok bool) {
+func scanSimpleJSONBytes(b []byte, i int) (val []byte, next int, hasEscape bool, ok bool) {
 	if i >= len(b) || b[i] != '"' {
-		return "", 0, false, false
+		return nil, 0, false, false
 	}
 	start := i + 1
 	i = start
+	asciiOnly := true
 	for i < len(b) {
 		c := b[i]
 		if c == '"' {
-			if !utf8.Valid(b[start:i]) {
-				return "", 0, false, false
+			if !asciiOnly && !utf8.Valid(b[start:i]) {
+				return nil, 0, false, false
 			}
-			return string(b[start:i]), i + 1, false, true
+			return b[start:i], i + 1, false, true
 		}
 		if c == '\\' {
-			return "", 0, true, false
+			return nil, 0, true, false
 		}
 		if c < 0x20 {
-			return "", 0, false, false
+			return nil, 0, false, false
+		}
+		if c >= 0x80 {
+			asciiOnly = false
 		}
 		i++
 	}
-	return "", 0, false, false
+	return nil, 0, false, false
+}
+
+// scanSimpleJSONString scans a JSON string starting at b[i] == '"'.
+func scanSimpleJSONString(b []byte, i int) (val string, next int, hasEscape bool, ok bool) {
+	raw, next, hasEscape, ok := scanSimpleJSONBytes(b, i)
+	if !ok {
+		return "", 0, hasEscape, false
+	}
+	return string(raw), next, false, true
+}
+
+func isLowerHexBytes(b []byte, wantLen int) bool {
+	if len(b) != wantLen {
+		return false
+	}
+	for _, c := range b {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiEqualFoldBytes(a []byte, target string) bool {
+	if len(a) != len(target) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], target[i]
+		if ca == cb {
+			continue
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRFC3339NanoBytes(b []byte) (time.Time, error) {
+	// Fast path for UTC timestamps: YYYY-MM-DDTHH:MM:SS[.nnnnnnnnn]Z
+	n := len(b)
+	if n >= 20 && n <= 30 && b[4] == '-' && b[7] == '-' && b[10] == 'T' && b[13] == ':' && b[16] == ':' && b[n-1] == 'Z' {
+		parse2 := func(p int) (int, bool) {
+			d0, d1 := b[p]-'0', b[p+1]-'0'
+			if d0 > 9 || d1 > 9 {
+				return 0, false
+			}
+			return int(d0)*10 + int(d1), true
+		}
+		yHi, ok0 := parse2(0)
+		yLo, ok1 := parse2(2)
+		mon, ok2 := parse2(5)
+		day, ok3 := parse2(8)
+		hr, ok4 := parse2(11)
+		min, ok5 := parse2(14)
+		sec, ok6 := parse2(17)
+		if ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && mon >= 1 && mon <= 12 && day >= 1 && day <= 31 && hr <= 23 && min <= 59 && sec <= 59 {
+			nsec := 0
+			ok := true
+			if n > 20 {
+				if b[19] != '.' || n == 21 {
+					ok = false
+				} else {
+					mult := 100000000
+					for i := 20; i < n-1; i++ {
+						d := b[i] - '0'
+						if d > 9 {
+							ok = false
+							break
+						}
+						nsec += int(d) * mult
+						mult /= 10
+					}
+				}
+			}
+			if ok {
+				t := time.Date(yHi*100+yLo, time.Month(mon), day, hr, min, sec, nsec, time.UTC)
+				if int(t.Month()) == mon && t.Day() == day {
+					return t, nil
+				}
+			}
+		}
+	}
+	return time.Parse(time.RFC3339Nano, string(b))
 }
 
 // scanJSONUint scans a non-negative JSON integer (no leading zero except "0").
@@ -283,22 +378,23 @@ func scanJSONUint(b []byte, i int) (uint64, int, bool) {
 	if i >= len(b) || b[i] < '0' || b[i] > '9' {
 		return 0, 0, false
 	}
-	start := i
 	if b[i] == '0' {
 		i++
-		if i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		if i < len(b) && (b[i] >= '0' && b[i] <= '9' || b[i] == '.' || b[i] == 'e' || b[i] == 'E') {
 			return 0, 0, false
 		}
-	} else {
-		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
-			i++
+		return 0, i, true
+	}
+	var v uint64
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		d := uint64(b[i] - '0')
+		if v > (math.MaxUint64-d)/10 {
+			return 0, 0, false
 		}
+		v = v*10 + d
+		i++
 	}
 	if i < len(b) && (b[i] == '.' || b[i] == 'e' || b[i] == 'E') {
-		return 0, 0, false
-	}
-	v, err := strconv.ParseUint(string(b[start:i]), 10, 64)
-	if err != nil {
 		return 0, 0, false
 	}
 	return v, i, true
@@ -392,15 +488,12 @@ func hasCaseAliasedPolicyKey(b []byte) (aliased bool, fallback bool) {
 		return false, false
 	}
 	for {
-		key, next, esc, ok := scanSimpleJSONString(b, i)
-		if !ok {
+		key, next, esc, ok := scanSimpleJSONBytes(b, i)
+		if !ok || esc {
 			return false, true
 		}
-		if esc {
-			return false, true
-		}
-		if (strings.EqualFold(key, "wireVersion") && key != "wireVersion") ||
-			(strings.EqualFold(key, "pepPolicyRevision") && key != "pepPolicyRevision") {
+		if (asciiEqualFoldBytes(key, "wireVersion") && string(key) != "wireVersion") ||
+			(asciiEqualFoldBytes(key, "pepPolicyRevision") && string(key) != "pepPolicyRevision") {
 			return true, false
 		}
 		i = skipJSONWS(b, next)
@@ -426,132 +519,132 @@ func hasCaseAliasedPolicyKey(b []byte) (aliased bool, fallback bool) {
 }
 
 // decodeStreamCheckFast parses {"results":[{"allowed":bool,"reason":str}],"pepPolicyRevision":int}
-// in a single zero-map pass. Returns handled=false if escaped strings are encountered.
-func decodeStreamCheckFast(b []byte) (allowed bool, reason string, rev int64, ok bool, handled bool) {
+// in a single zero-map, zero-allocation pass. Returns handled=false if escaped strings are encountered.
+func decodeStreamCheckFast(b []byte) (allowed bool, hasReason bool, rev int64, ok bool, handled bool) {
 	i := skipJSONWS(b, 0)
 	if i >= len(b) || b[i] != '{' {
-		return false, "", 0, false, false
+		return false, false, 0, false, false
 	}
 	i = skipJSONWS(b, i+1)
 	var seenTop uint8
 	for {
 		if i >= len(b) || b[i] == '}' {
-			return false, "", 0, false, false
+			return false, false, 0, false, false
 		}
-		key, next, esc, sok := scanSimpleJSONString(b, i)
+		key, next, esc, sok := scanSimpleJSONBytes(b, i)
 		if !sok {
 			if esc {
-				return false, "", 0, false, false
+				return false, false, 0, false, false
 			}
-			return false, "", 0, false, true
+			return false, false, 0, false, true
 		}
 		i = skipJSONWS(b, next)
 		if i >= len(b) || b[i] != ':' {
-			return false, "", 0, false, true
+			return false, false, 0, false, true
 		}
 		i = skipJSONWS(b, i+1)
-		switch key {
+		switch string(key) {
 		case "pepPolicyRevision":
 			if seenTop&1 != 0 {
-				return false, "", 0, false, true
+				return false, false, 0, false, true
 			}
 			seenTop |= 1
 			v, n, uok := scanJSONUint(b, i)
 			if !uok || v == 0 || v > math.MaxInt64 {
-				return false, "", 0, false, true
+				return false, false, 0, false, true
 			}
 			rev = int64(v)
 			i = n
 		case "results":
 			if seenTop&2 != 0 || i >= len(b) || b[i] != '[' {
-				return false, "", 0, false, true
+				return false, false, 0, false, true
 			}
 			seenTop |= 2
 			i = skipJSONWS(b, i+1)
 			if i >= len(b) || b[i] != '{' {
-				return false, "", 0, false, true
+				return false, false, 0, false, true
 			}
 			i = skipJSONWS(b, i+1)
 			var seenItem uint8
 			for {
-				ikey, inext, iesc, isok := scanSimpleJSONString(b, i)
+				ikey, inext, iesc, isok := scanSimpleJSONBytes(b, i)
 				if !isok {
 					if iesc {
-						return false, "", 0, false, false
+						return false, false, 0, false, false
 					}
-					return false, "", 0, false, true
+					return false, false, 0, false, true
 				}
 				i = skipJSONWS(b, inext)
 				if i >= len(b) || b[i] != ':' {
-					return false, "", 0, false, true
+					return false, false, 0, false, true
 				}
 				i = skipJSONWS(b, i+1)
-				switch ikey {
+				switch string(ikey) {
 				case "allowed":
 					if seenItem&1 != 0 {
-						return false, "", 0, false, true
+						return false, false, 0, false, true
 					}
 					seenItem |= 1
 					bv, n, bok := scanJSONBool(b, i)
 					if !bok {
-						return false, "", 0, false, true
+						return false, false, 0, false, true
 					}
 					allowed = bv
 					i = n
 				case "reason":
 					if seenItem&2 != 0 {
-						return false, "", 0, false, true
+						return false, false, 0, false, true
 					}
 					seenItem |= 2
-					sv, n, sesc, ssok := scanSimpleJSONString(b, i)
+					sv, n, sesc, ssok := scanSimpleJSONBytes(b, i)
 					if !ssok {
 						if sesc {
-							return false, "", 0, false, false
+							return false, false, 0, false, false
 						}
-						return false, "", 0, false, true
+						return false, false, 0, false, true
 					}
-					reason = sv
+					hasReason = len(sv) > 0
 					i = n
 				default:
-					return false, "", 0, false, true
+					return false, false, 0, false, true
 				}
 				i = skipJSONWS(b, i)
 				if i >= len(b) {
-					return false, "", 0, false, true
+					return false, false, 0, false, true
 				}
 				if b[i] == '}' {
 					i++
 					break
 				}
 				if b[i] != ',' {
-					return false, "", 0, false, true
+					return false, false, 0, false, true
 				}
 				i = skipJSONWS(b, i+1)
 			}
 			if seenItem != 3 {
-				return false, "", 0, false, true
+				return false, false, 0, false, true
 			}
 			i = skipJSONWS(b, i)
 			if i >= len(b) || b[i] != ']' {
-				return false, "", 0, false, true
+				return false, false, 0, false, true
 			}
 			i++
 		default:
-			return false, "", 0, false, true
+			return false, false, 0, false, true
 		}
 		i = skipJSONWS(b, i)
 		if i >= len(b) {
-			return false, "", 0, false, true
+			return false, false, 0, false, true
 		}
 		if b[i] == '}' {
 			i = skipJSONWS(b, i+1)
 			if i != len(b) || seenTop != 3 {
-				return false, "", 0, false, true
+				return false, false, 0, false, true
 			}
-			return allowed, reason, rev, true, true
+			return allowed, hasReason, rev, true, true
 		}
 		if b[i] != ',' {
-			return false, "", 0, false, true
+			return false, false, 0, false, true
 		}
 		i = skipJSONWS(b, i+1)
 	}

@@ -76,9 +76,12 @@ func (g *grpcLearner) decide(ctx context.Context, evidence []byte, authorization
 	}
 	ctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
-	md := metadata.Pairs("x-grant-app-auth-key", appKey, "authorization", authorization)
+	md := metadata.MD{
+		"x-grant-app-auth-key": {appKey},
+		"authorization":        {authorization},
+	}
 	if org != "" {
-		md.Set("x-organization-id", org)
+		md["x-organization-id"] = []string{org}
 	}
 	ctx = metadata.NewOutgoingContext(ctx, md)
 	r, err := g.client.DecideHttp(ctx, &pdppb.DecisionRequest{EvidenceJson: evidence})
@@ -118,7 +121,11 @@ func (g *grpcLearner) decideGrpc(ctx context.Context, evidence []byte, authoriza
 	}
 	ctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-grant-app-auth-key", appKey, "authorization", authorization, "x-organization-id", org))
+	ctx = metadata.NewOutgoingContext(ctx, metadata.MD{
+		"x-grant-app-auth-key": {appKey},
+		"authorization":        {authorization},
+		"x-organization-id":    {org},
+	})
 	r, err := g.client.DecideGrpc(ctx, &pdppb.DecisionRequest{EvidenceJson: evidence})
 	if err != nil {
 		return nil, err
@@ -135,7 +142,11 @@ func (g *grpcLearner) batchCheckProviderUser(ctx context.Context, provider strin
 	}
 	ctx, cancel := context.WithTimeout(ctx, g.timeout)
 	defer cancel()
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("x-grant-app-auth-key", appKey, "authorization", authorization, "x-organization-id", org))
+	ctx = metadata.NewOutgoingContext(ctx, metadata.MD{
+		"x-grant-app-auth-key": {appKey},
+		"authorization":        {authorization},
+		"x-organization-id":    {org},
+	})
 	r, err := g.client.BatchCheckProviderUser(ctx, &pdppb.ProviderUserBatchRequest{ProviderId: provider, ChecksJson: checks})
 	if err != nil {
 		return nil, err
