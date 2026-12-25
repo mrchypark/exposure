@@ -4,7 +4,8 @@ go 1.27.5
 
 require (
 	github.com/mrchypark/exposure v0.0.0
-	github.com/mrchypark/grant v0.23.0
+	github.com/mrchypark/grant v0.23.1
+	google.golang.org/grpc v1.86.0
 )
 
 require (
@@ -121,7 +122,6 @@ require (
 	google.golang.org/genproto v0.0.0-20261214173527-5f09e1c32006 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261214173527-5f09e1c32006 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
-	google.golang.org/grpc v1.86.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/ini.v1 v1.68.0 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect

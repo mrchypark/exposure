@@ -624,6 +624,38 @@ func (p *Proxy) runUserBatchChecks(ctx context.Context, checks []uniqueResponseC
 }
 
 func (p *Proxy) runUserBatchChecksChunk(ctx context.Context, checks []uniqueResponseCheck, auth, org string) ([]bool, error) {
+	// Zero-JSON fast path for in-process PDP backends.
+	if direct, ok := p.backend.(pdpbackend.DirectBatchChecker); ok {
+		in := make([]pdpbackend.UserCheck, len(checks))
+		for i, ch := range checks {
+			in[i] = pdpbackend.UserCheck{
+				Action:       ch.Action,
+				ResourceType: ch.ResourceType,
+				ResourceID:   ch.ResourceID,
+			}
+		}
+		out, err := direct.BatchCheckUserDirect(ctx, p.cfg.ProviderID, in, auth, org)
+		if err != nil {
+			var de decisionError
+			if errors.As(err, &de) {
+				return nil, de
+			}
+			switch status.Code(err) {
+			case codes.Unauthenticated:
+				return nil, decisionError{401, "unauthorized"}
+			case codes.PermissionDenied:
+				return nil, decisionError{403, "forbidden"}
+			case codes.DeadlineExceeded:
+				return nil, decisionError{504, "dependency_timeout"}
+			}
+			return nil, decisionError{502, "dependency_unavailable"}
+		}
+		if len(out) != len(checks) {
+			return nil, decisionError{502, "dependency_unavailable"}
+		}
+		return out, nil
+	}
+
 	type batchReqResource struct {
 		Provider string `json:"provider"`
 		Type     string `json:"type"`

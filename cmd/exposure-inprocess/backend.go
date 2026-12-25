@@ -165,36 +165,30 @@ func (b *inProcessBackend) DecideGRPC(ctx context.Context, evidence []byte, auth
 
 func (b *inProcessBackend) BatchCheckProviderUser(ctx context.Context, providerID string, checks []byte, auth, org string) ([]byte, error) {
 	var req struct {
-		Checks []struct {
-			Action   string `json:"action"`
-			Resource struct {
-				Provider     string `json:"provider"`
-				ProviderID   string `json:"providerId"`
-				Type         string `json:"type"`
-				ResourceType string `json:"resourceType"`
-				ID           string `json:"id"`
-			} `json:"resource"`
-		} `json:"checks"`
+		Checks []pdp.ApplicationCheck `json:"checks"`
 	}
 	if err := json.Unmarshal(checks, &req); err != nil {
-		return nil, err
+		return nil, status.Error(codes.InvalidArgument, "invalid checks payload")
 	}
-	mapped := make([]pdp.ApplicationCheck, len(req.Checks))
-	for i, c := range req.Checks {
-		prov := c.Resource.Provider
-		if prov == "" {
-			prov = c.Resource.ProviderID
-		}
-		rtype := c.Resource.Type
-		if rtype == "" {
-			rtype = c.Resource.ResourceType
-		}
+	res, err := b.pdp.UserBatchCheck(ctx, auth, org, providerID, req.Checks)
+	if err != nil {
+		return nil, pdpErrorToGRPC(err)
+	}
+	return json.Marshal(res)
+}
+
+func (b *inProcessBackend) BatchCheckUserDirect(ctx context.Context, providerID string, checks []pdpbackend.UserCheck, auth, org string) ([]bool, error) {
+	if len(checks) == 0 {
+		return nil, nil
+	}
+	mapped := make([]pdp.ApplicationCheck, len(checks))
+	for i, c := range checks {
 		mapped[i] = pdp.ApplicationCheck{
 			Action: c.Action,
 			Resource: pdp.AuthorizationResource{
-				ProviderID:   prov,
-				ResourceType: rtype,
-				ID:           c.Resource.ID,
+				ProviderID:   providerID,
+				ResourceType: c.ResourceType,
+				ID:           c.ResourceID,
 			},
 		}
 	}
@@ -202,7 +196,17 @@ func (b *inProcessBackend) BatchCheckProviderUser(ctx context.Context, providerI
 	if err != nil {
 		return nil, pdpErrorToGRPC(err)
 	}
-	return json.Marshal(res)
+	if res.PEPPolicyRevision <= 0 || len(res.Results) != len(checks) {
+		return nil, status.Error(codes.Unavailable, "incomplete batch check result")
+	}
+	out := make([]bool, len(checks))
+	for i, r := range res.Results {
+		if r.Reason == "" {
+			return nil, status.Error(codes.Unavailable, "missing decision reason")
+		}
+		out[i] = r.Allowed
+	}
+	return out, nil
 }
 
 func (b *inProcessBackend) ResolveRecordScope(ctx context.Context, auth, org, providerID, capabilityID string, capabilityVersion uint64) (*pdpbackend.ScopeSnapshot, error) {
