@@ -1794,23 +1794,28 @@ func rawQueryHasKey(raw, key string) bool {
 	if raw == "" {
 		return false
 	}
-	if !strings.Contains(raw, "%") && !strings.Contains(raw, "+") {
+	if strings.IndexAny(raw, "%+;") < 0 {
 		start := 0
 		for i := 0; i <= len(raw); i++ {
 			if i == len(raw) || raw[i] == '&' {
 				part := raw[start:i]
-				if eq := strings.IndexByte(part, '='); eq >= 0 {
-					part = part[:eq]
-				}
-				if part == key {
-					return true
+				if part != "" {
+					if eq := strings.IndexByte(part, '='); eq >= 0 {
+						part = part[:eq]
+					}
+					if part == key {
+						return true
+					}
 				}
 				start = i + 1
 			}
 		}
 		return false
 	}
-	q, _ := url.ParseQuery(raw)
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		return true
+	}
 	return q.Has(key)
 }
 

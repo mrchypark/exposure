@@ -185,34 +185,59 @@ func (d *businessDraft) loadCatalog(ctx context.Context, now time.Time) (*cached
 	byMethod := make(map[string]businessCapability, len(cat.Capabilities))
 	evidencePrefix := make(map[string][]byte, len(cat.Capabilities))
 	emptyHash := shaBytes(nil)
+	appendJSONStr := func(dst []byte, s string) ([]byte, error) {
+		b, err := json.Marshal(s)
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, b...), nil
+	}
 	for _, cap := range cat.Capabilities {
 		if cap.Enabled {
 			byMethod[cap.FullMethod] = cap
 			var pre []byte
 			pre = append(pre, `{"wireVersion":1,"providerId":`...)
-			pre = strconv.AppendQuote(pre, cat.ProviderID)
+			if pre, err = appendJSONStr(pre, cat.ProviderID); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"pepClientId":`...)
-			pre = strconv.AppendQuote(pre, cat.PepClientID)
+			if pre, err = appendJSONStr(pre, cat.PepClientID); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"pepPolicyRevision":`...)
 			pre = strconv.AppendInt(pre, cat.PepPolicyRevision, 10)
 			pre = append(pre, `,"catalogGeneration":`...)
 			pre = strconv.AppendUint(pre, cat.Generation, 10)
 			pre = append(pre, `,"catalogDigest":`...)
-			pre = strconv.AppendQuote(pre, cat.CatalogDigest)
+			if pre, err = appendJSONStr(pre, cat.CatalogDigest); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"capabilityId":`...)
-			pre = strconv.AppendQuote(pre, cap.CapabilityID)
+			if pre, err = appendJSONStr(pre, cap.CapabilityID); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"capabilityVersion":`...)
 			pre = strconv.AppendUint(pre, cap.Version, 10)
 			pre = append(pre, `,"contractDigest":`...)
-			pre = strconv.AppendQuote(pre, cap.ContractDigest)
+			if pre, err = appendJSONStr(pre, cap.ContractDigest); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"fullMethod":`...)
-			pre = strconv.AppendQuote(pre, cap.FullMethod)
+			if pre, err = appendJSONStr(pre, cap.FullMethod); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"descriptorDigest":`...)
-			pre = strconv.AppendQuote(pre, cap.DescriptorDigest)
+			if pre, err = appendJSONStr(pre, cap.DescriptorDigest); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"rpcKind":"unary","resourceType":`...)
-			pre = strconv.AppendQuote(pre, cap.ResourceType)
+			if pre, err = appendJSONStr(pre, cap.ResourceType); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"resourceId":`...)
-			pre = strconv.AppendQuote(pre, cap.ResourceID)
+			if pre, err = appendJSONStr(pre, cap.ResourceID); err != nil {
+				return nil, err
+			}
 			pre = append(pre, `,"forwardedMetadataDigest":"`...)
 			pre = append(pre, emptyHash...)
 			pre = append(pre, `","messageDigest":"`...)
@@ -319,7 +344,12 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	}
 	matched = true
 	bodyPtr := getRPCBuf()
-	defer putRPCBuf(bodyPtr)
+	returnBody := true
+	defer func() {
+		if returnBody {
+			putRPCBuf(bodyPtr)
+		}
+	}()
 	if err := stream.RecvMsg(bodyPtr); err != nil || uint64(len(*bodyPtr)) > selected.MaxMessageBytes || len(*bodyPtr) > d.maxBytes {
 		return status.Error(codes.InvalidArgument, "invalid request")
 	}
@@ -395,10 +425,14 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	// learner credentials, and never retry an uncertain upstream invocation.
 	// response is handed directly to stream.SendMsg (which grpc-go may flush
 	// asynchronously), so it must not be returned to a pool on return.
+	// Similarly, if Invoke returns an error, loopyWriter may still reference
+	// *bodyPtr, so only recycle bodyPtr when Invoke succeeds.
 	var response []byte
+	returnBody = false
 	if err := d.upstream.Invoke(upstreamCtx, method, bodyPtr, &response, d.upstreamOpts...); err != nil {
 		return status.Error(codes.Unavailable, "upstream unavailable")
 	}
+	returnBody = true
 	if len(response) > d.maxBytes {
 		return status.Error(codes.ResourceExhausted, "response too large")
 	}

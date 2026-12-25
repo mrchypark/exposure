@@ -6,7 +6,17 @@ import (
 )
 
 func BenchmarkLoad(b *testing.B) {
+	clearOptional := func(b *testing.B) {
+		for _, k := range []string{
+			"EXPOSURE_GRANT_GRPC_TARGET", "EXPOSURE_GRANT_GRPC_CA_FILE", "EXPOSURE_GRANT_GRPC_SERVER_NAME",
+			"EXPOSURE_BUSINESS_GRPC_FILE", "EXPOSURE_STREAM_GRPC_FILE", "EXPOSURE_PROVIDER_TOKEN_FILE",
+			"EXPOSURE_SINK_URL", "EXPOSURE_SINK_TOKEN", "EXPOSURE_SINK_TOKEN_FILE",
+		} {
+			b.Setenv(k, "")
+		}
+	}
 	b.Run("proxy_http_learner_no_sink", func(b *testing.B) {
+		clearOptional(b)
 		b.Setenv("EXPOSURE_PROXY_ENABLED", "true")
 		b.Setenv("EXPOSURE_GRANT_LEARNER_URL", "http://127.0.0.1:8080")
 		b.Setenv("EXPOSURE_PROVIDER_AUTHORIZATION_MODE", "forward-user")
@@ -28,6 +38,7 @@ func BenchmarkLoad(b *testing.B) {
 	})
 
 	b.Run("proxy_grpc_learner_with_sink", func(b *testing.B) {
+		clearOptional(b)
 		b.Setenv("EXPOSURE_PROXY_ENABLED", "true")
 		b.Setenv("EXPOSURE_GRANT_GRPC_TARGET", "127.0.0.1:9090")
 		b.Setenv("EXPOSURE_PROVIDER_AUTHORIZATION_MODE", "forward-user")

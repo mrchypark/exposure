@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 
@@ -89,15 +88,27 @@ func newStreamPilot(p *Proxy, target, method string, descriptor []byte, digest, 
 		grpc.MaxCallRecvMsgSize(streamFrameWireMax),
 		grpc.MaxCallSendMsgSize(streamRequestMax),
 	}
+	actionJSON, err := json.Marshal(action)
+	if err != nil {
+		return nil, err
+	}
+	providerJSON, err := json.Marshal(provider)
+	if err != nil {
+		return nil, err
+	}
+	resourceJSON, err := json.Marshal(resource)
+	if err != nil {
+		return nil, err
+	}
 	var pre []byte
 	pre = append(pre, `{"checks":[{"action":`...)
-	pre = strconv.AppendQuote(pre, action)
+	pre = append(pre, actionJSON...)
 	pre = append(pre, `,"resource":{"id":`...)
 	var suf []byte
 	suf = append(suf, `,"provider":`...)
-	suf = strconv.AppendQuote(suf, provider)
+	suf = append(suf, providerJSON...)
 	suf = append(suf, `,"type":`...)
-	suf = strconv.AppendQuote(suf, resource)
+	suf = append(suf, resourceJSON...)
 	suf = append(suf, `}}]}`...)
 	return &streamPilot{proxy: p, upstream: conn, method: method, provider: provider, org: org, action: action, resource: resource, resourceKey: resourceKey, selectors: append([]string(nil), selectors...), fixed: fixedCopy, limit: limit, maxFrames: maxFrames, sem: make(chan struct{}, 16), streamOpts: opts, checkPrefix: pre, checkSuffix: suf}, nil
 }
@@ -259,7 +270,9 @@ type streamCheckResponse struct {
 func (s *streamPilot) check(ctx context.Context, auth, org, resourceID string) error {
 	var stack [256]byte
 	body := append(stack[:0], s.checkPrefix...)
-	body = strconv.AppendQuote(body, resourceID)
+	body = append(body, '"')
+	body = append(body, resourceID...)
+	body = append(body, '"')
 	body = append(body, s.checkSuffix...)
 	decisionJSON, err := s.proxy.learner.batchCheckProviderUser(ctx, s.provider, body, auth, org, s.proxy.cfg.AppAuthKey)
 	if err != nil {

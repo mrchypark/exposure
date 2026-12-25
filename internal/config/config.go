@@ -354,15 +354,25 @@ func isCanonicalDNS(host string) bool {
 		return false
 	}
 	start := 0
+	var lastLabel string
 	for i := 0; i <= len(host); i++ {
 		if i == len(host) || host[i] == '.' {
-			if !isDNSLabel(host[start:i]) {
+			label := host[start:i]
+			if !isDNSLabel(label) {
 				return false
 			}
+			lastLabel = label
 			start = i + 1
 		}
 	}
-	return true
+	// Reject all-numeric final labels (RFC 3696 §2) so octal, shorthand,
+	// leading-zero, or integer IPv4 spellings cannot bypass IP canonicalization.
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] >= 'a' && lastLabel[i] <= 'z' {
+			return true
+		}
+	}
+	return false
 }
 
 func validateFixedOrigin(raw string) error {
@@ -449,7 +459,8 @@ func validateSinkURL(raw string) error {
 	}
 	for i := schemeLen; i < len(raw); i++ {
 		c := raw[i]
-		if c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == '@' || c == '\\' || c == '%' {
+		if c <= 0x20 || c >= 0x7f || c == '?' || c == '#' || c == '@' || c == '\\' || c == '%' ||
+			c == '"' || c == '<' || c == '>' || c == '{' || c == '}' || c == '|' || c == '^' || c == '`' {
 			return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
 		}
 	}
@@ -465,11 +476,19 @@ func validateSinkURL(raw string) error {
 		return err
 	}
 	if path != "" {
+		if len(path) > 1 && path[len(path)-1] == '/' {
+			return fmt.Errorf("must use a clean path without trailing slash")
+		}
+		for i := 0; i < len(path); i++ {
+			if path[i] == '[' || path[i] == ']' {
+				return fmt.Errorf("must use a clean path")
+			}
+		}
 		segStart := 1
 		for i := 1; i <= len(path); i++ {
 			if i == len(path) || path[i] == '/' {
 				seg := path[segStart:i]
-				if (seg == "" && i < len(path)) || seg == "." || seg == ".." {
+				if (seg == "" && len(path) > 1) || seg == "." || seg == ".." {
 					return fmt.Errorf("must use a clean path without dot segments")
 				}
 				segStart = i + 1

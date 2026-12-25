@@ -344,8 +344,10 @@ func (s *Sink) finalize(ev *Event) bool {
 	ev.Actor = sanitizeActor(ev.Actor)
 	ev.OperationID = SanitizeToken(ev.OperationID)
 	if ev.Causation != nil {
-		ev.Causation.AttemptID = SanitizeToken(ev.Causation.AttemptID)
-		ev.Causation.CausationEventID = SanitizeToken(ev.Causation.CausationEventID)
+		c := *ev.Causation
+		c.AttemptID = SanitizeToken(c.AttemptID)
+		c.CausationEventID = SanitizeToken(c.CausationEventID)
+		ev.Causation = &c
 	}
 	if ev.Summary.LatencyMS < 0 {
 		ev.Summary.LatencyMS = 0
@@ -355,7 +357,11 @@ func (s *Sink) finalize(ev *Event) bool {
 
 	buf := eventBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	defer eventBufPool.Put(buf)
+	defer func() {
+		if buf.Cap() <= 16<<10 {
+			eventBufPool.Put(buf)
+		}
+	}()
 
 	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)

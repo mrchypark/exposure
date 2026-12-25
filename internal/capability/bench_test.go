@@ -394,6 +394,7 @@ func newBenchHTTPProxy(b *testing.B, allowDecision bool, withSink bool) (*Proxy,
 		ExpiresAt:    time.Now().UTC().Add(time.Hour).Format(time.RFC3339),
 		expiresAt:    time.Now().UTC().Add(time.Hour),
 	}
+	cat.expiresAtRaw = cat.ExpiresAt
 	cat.CatalogDigest = catalogDigest(cat)
 
 	p, err := New(config.ProxyConfig{
@@ -617,7 +618,8 @@ func BenchmarkHTTPProxyWithGRPCLearner(b *testing.B) {
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, req)
 				if w.Code != http.StatusOK {
-					b.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+					b.Errorf("status=%d body=%s", w.Code, w.Body.String())
+					return
 				}
 			}
 		})
@@ -628,12 +630,20 @@ func BenchmarkHTTPProxyWithGRPCLearner(b *testing.B) {
 
 type benchUnaryPDP struct {
 	pdppb.UnimplementedPolicyDecisionPointServer
-	catalog []byte
-	allow   bool
+	cat   businessCatalog
+	allow bool
 }
 
 func (p *benchUnaryPDP) GetGrpcCatalog(context.Context, *pdppb.CatalogRequest) (*pdppb.CatalogResponse, error) {
-	return &pdppb.CatalogResponse{CatalogJson: p.catalog}, nil
+	now := time.Now().UTC()
+	cat := p.cat
+	cat.IssuedAt = now.Format(time.RFC3339Nano)
+	cat.ExpiresAt = now.Add(25 * time.Second).Format(time.RFC3339Nano)
+	b, err := json.Marshal(cat)
+	if err != nil {
+		return nil, err
+	}
+	return &pdppb.CatalogResponse{CatalogJson: b}, nil
 }
 
 func (p *benchUnaryPDP) DecideGrpc(_ context.Context, in *pdppb.DecisionRequest) (*pdppb.DecisionResponse, error) {
@@ -686,14 +696,13 @@ func newBenchUnaryProxy(b *testing.B, allow, withSink bool) (*grpc.ClientConn, f
 		IssuedAt: now.Format(time.RFC3339Nano), ExpiresAt: now.Add(25 * time.Second).Format(time.RFC3339Nano),
 	}
 	cat.CatalogDigest, _ = businessCatalogDigest(cat)
-	catalogBytes, _ := json.Marshal(cat)
 
 	pdpListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		b.Fatal(err)
 	}
 	pdp := grpc.NewServer()
-	pdppb.RegisterPolicyDecisionPointServer(pdp, &benchUnaryPDP{catalog: catalogBytes, allow: allow})
+	pdppb.RegisterPolicyDecisionPointServer(pdp, &benchUnaryPDP{cat: cat, allow: allow})
 	go pdp.Serve(pdpListener)
 
 	upstreamListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -805,7 +814,8 @@ func BenchmarkGRPCUnaryProxy(b *testing.B) {
 						err := conn.Invoke(ctx, "/fixture.Service/Get", &payload, &resp, grpc.ForceCodec(rawRPCCodec{}))
 						cancel()
 						if err != nil {
-							b.Fatal(err)
+							b.Error(err)
+							return
 						}
 					}
 				})
