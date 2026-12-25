@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mrchypark/exposure/internal/contracts"
+	"github.com/mrchypark/exposure/internal/sink"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -180,9 +181,25 @@ func (d *businessDraft) invalidateCatalog(expected *cachedBusinessCatalog) {
 	d.catMu.Unlock()
 }
 
-func (d *businessDraft) handler(_ any, stream grpc.ServerStream) error {
+func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) {
 	if d.proxy == nil || d.proxy.learner == nil || d.upstream == nil || d.maxBytes <= 0 || d.sem == nil {
 		return status.Error(codes.Unavailable, "unavailable")
+	}
+	evSink := d.proxy.sink.Load()
+	var (
+		start       time.Time
+		verifiedOrg string
+		method      string
+		selected    businessCapability
+		matched     bool
+		actor       string
+	)
+	method, _ = grpc.MethodFromServerStream(stream)
+	if evSink != nil {
+		start = time.Now()
+		defer func() {
+			d.emitGRPCEvent(evSink, verifiedOrg, method, selected, matched, actor, retErr, start)
+		}()
 	}
 	// The native transport cancels both RecvMsg calls on deadline; do not
 	// spawn a reader goroutine that could outlive the request.
@@ -223,23 +240,26 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) error {
 	if len(authVals) != 1 || len(orgVals) != 1 {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
-	auth, org, err := extractBearerHeader(authVals[0], orgVals[0])
+	var auth, org string
+	var err error
+	auth, org, err = extractBearerHeader(authVals[0], orgVals[0])
 	if err != nil {
 		return status.Error(codes.Unauthenticated, "unauthorized")
 	}
-	method, ok := grpc.MethodFromServerStream(stream)
-	if !ok {
+	if method == "" {
 		return status.Error(codes.InvalidArgument, "invalid method")
 	}
 	cached, err := d.loadCatalog(stream.Context(), now.UTC())
 	if err != nil {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
-	selected, found := cached.byMethod[method]
+	var found bool
+	selected, found = cached.byMethod[method]
 	approved, present := d.allowed[method]
 	if !found || !present || selected != approved || selected.MaxMessageBytes > uint64(d.maxBytes) {
 		return status.Error(codes.PermissionDenied, "denied")
 	}
+	matched = true
 	var body []byte
 	if err := stream.RecvMsg(&body); err != nil || uint64(len(body)) > selected.MaxMessageBytes || len(body) > d.maxBytes {
 		return status.Error(codes.InvalidArgument, "invalid request")
@@ -286,7 +306,11 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) error {
 		}
 		return mapLearnerGRPCError(err)
 	}
-	expiry, ok := verifyBusinessReceiptTyped(decisionJSON, evidence, selected.ActionID, org, cached.expiresAt, time.Now().UTC())
+	expiry, subject, ok := verifyBusinessReceiptTyped(decisionJSON, evidence, selected.ActionID, org, cached.expiresAt, time.Now().UTC())
+	if subject != "" {
+		actor = subject
+		verifiedOrg = org
+	}
 	if !ok {
 		d.invalidateCatalog(cached)
 		return status.Error(codes.PermissionDenied, "denied")
@@ -305,6 +329,60 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) error {
 	return stream.SendMsg(&response)
 }
 
+func (d *businessDraft) emitGRPCEvent(evSink *sink.Sink, verifiedOrg, method string, selected businessCapability, matched bool, actor string, err error, start time.Time) {
+	if evSink == nil {
+		return
+	}
+	code := status.Code(err)
+	isDeny := code == codes.Unauthenticated || code == codes.PermissionDenied
+	if !matched && !isDeny {
+		return
+	}
+	if !evSink.ShouldEmitGRPC(isDeny) {
+		return
+	}
+	eventType := "exposure.grpc.completed"
+	phase := "attempted"
+	outcome := "failed"
+	if isDeny {
+		eventType = "exposure.grpc.authz.denied"
+		phase = "rejected"
+		outcome = "denied"
+	} else if code == codes.OK {
+		phase = "committed"
+		outcome = "committed"
+	}
+	action := ""
+	capID := ""
+	var sourceRef *sink.SourceRef
+	if matched {
+		action = selected.ActionID
+		capID = selected.CapabilityID
+		sourceRef = &sink.SourceRef{
+			Provider:     d.proxy.cfg.ProviderID,
+			ResourceType: selected.ResourceType,
+			ResourceID:   selected.ResourceID,
+		}
+	}
+	evSink.Emit(sink.Event{
+		EventType: eventType,
+		Phase:     phase,
+		Outcome:   outcome,
+		OrgID:     verifiedOrg,
+		Actor:     actor,
+		Action:    action,
+		Causation: &sink.Causation{Source: "grpc"},
+		SourceRef: sourceRef,
+		Summary: sink.Summary{
+			Protocol:     "grpc",
+			FullMethod:   method,
+			CapabilityID: capID,
+			GRPCCode:     code.String(),
+			LatencyMS:    time.Since(start).Milliseconds(),
+		},
+	})
+}
+
 var businessReceiptKeys = []string{
 	"wireVersion", "providerId", "pepClientId", "pepPolicyRevision",
 	"catalogGeneration", "catalogDigest", "capabilityId", "capabilityVersion",
@@ -315,27 +393,27 @@ var businessReceiptKeys = []string{
 	"principalDigest", "issuedAt", "expiresAt",
 }
 
-func verifyBusinessReceiptTyped(raw []byte, ev businessDecisionEvidence, action, org string, catalogExpiry, now time.Time) (time.Time, bool) {
+func verifyBusinessReceiptTyped(raw []byte, ev businessDecisionEvidence, action, org string, catalogExpiry, now time.Time) (time.Time, string, bool) {
 	if len(raw) == 0 {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
-	if expiry, ok, handled := verifyBusinessReceiptFast(raw, ev, action, org, catalogExpiry, now); handled {
-		return expiry, ok
+	if expiry, subject, ok, handled := verifyBusinessReceiptFast(raw, ev, action, org, catalogExpiry, now); handled {
+		return expiry, subject, ok
 	}
 	if rejectDuplicateJSONKeys(raw) != nil {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || !exactKeys(fields, businessReceiptKeys...) {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
 	var credFields map[string]json.RawMessage
 	if json.Unmarshal(fields["providerCredential"], &credFields) != nil || !exactKeys(credFields, "subject", "audience") {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
 	var r businessDecisionReceipt
 	if strictJSON(raw, &r) != nil {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
 	if r.WireVersion == nil || r.ProviderID == nil || r.PepClientID == nil || r.PepPolicyRevision == nil ||
 		r.CatalogGeneration == nil || r.CatalogDigest == nil || r.CapabilityID == nil || r.CapabilityVersion == nil ||
@@ -344,7 +422,7 @@ func verifyBusinessReceiptTyped(raw []byte, ev businessDecisionEvidence, action,
 		r.ForwardedMetadataDigest == nil || r.ProviderCredentialDigest == nil || r.ProviderCredential == nil ||
 		r.RequestBinding == nil || r.Allowed == nil || r.Reason == nil || r.ActionID == nil ||
 		r.OrganizationID == nil || r.PrincipalDigest == nil || r.IssuedAt == nil || r.ExpiresAt == nil {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
 	if *r.WireVersion != ev.WireVersion || *r.ProviderID != ev.ProviderID || *r.PepClientID != ev.PepClientID ||
 		*r.PepPolicyRevision != ev.PepPolicyRevision || *r.CatalogGeneration != ev.CatalogGeneration ||
@@ -354,29 +432,32 @@ func verifyBusinessReceiptTyped(raw []byte, ev businessDecisionEvidence, action,
 		*r.MessageDigest != ev.MessageDigest || *r.MessageLength != ev.MessageLength ||
 		*r.ForwardedMetadataDigest != ev.ForwardedMetadataDigest || *r.ProviderCredentialDigest != ev.ProviderCredentialDigest ||
 		r.ProviderCredential.Subject == "" || r.ProviderCredential.Audience == "" || *r.RequestBinding != ev.RequestBinding {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
-	if !*r.Allowed || *r.Reason == "" || *r.ActionID != action || *r.OrganizationID != org || !contracts.IsPrincipalDigest(*r.PrincipalDigest) {
-		return time.Time{}, false
+	if *r.Reason == "" || *r.ActionID != action || *r.OrganizationID != org || !contracts.IsPrincipalDigest(*r.PrincipalDigest) {
+		return time.Time{}, "", false
 	}
 	issued, e1 := time.Parse(time.RFC3339Nano, *r.IssuedAt)
 	expiry, e2 := time.Parse(time.RFC3339Nano, *r.ExpiresAt)
 	if e1 != nil || e2 != nil || issued.After(now) || !expiry.After(now) || !expiry.After(issued) || expiry.Sub(issued) > 5*time.Second || expiry.After(catalogExpiry) {
-		return time.Time{}, false
+		return time.Time{}, "", false
 	}
-	return expiry, true
+	if !*r.Allowed {
+		return time.Time{}, r.ProviderCredential.Subject, false
+	}
+	return expiry, r.ProviderCredential.Subject, true
 }
 
-func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, org string, catalogExpiry, now time.Time) (time.Time, bool, bool) {
+func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, org string, catalogExpiry, now time.Time) (time.Time, string, bool, bool) {
 	i := skipJSONWS(b, 0)
 	if i >= len(b) || b[i] != '{' {
-		return time.Time{}, false, false
+		return time.Time{}, "", false, false
 	}
 	i = skipJSONWS(b, i+1)
 	const allSeen uint32 = (1 << 27) - 1
 	var seen uint32
 	var allowed bool
-	var reason, issuedText, expiryText string
+	var subject, reason, issuedText, expiryText string
 
 	mark := func(bit uint32) bool {
 		if seen&bit != 0 {
@@ -416,96 +497,96 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 
 	for {
 		if i >= len(b) || b[i] == '}' {
-			return time.Time{}, false, true
+			return time.Time{}, "", false, true
 		}
 		key, next, esc, sok := scanSimpleJSONString(b, i)
 		if !sok {
 			if esc {
-				return time.Time{}, false, false
+				return time.Time{}, "", false, false
 			}
-			return time.Time{}, false, true
+			return time.Time{}, "", false, true
 		}
 		i = skipJSONWS(b, next)
 		if i >= len(b) || b[i] != ':' {
-			return time.Time{}, false, true
+			return time.Time{}, "", false, true
 		}
 		i = skipJSONWS(b, i+1)
 		switch key {
 		case "wireVersion":
 			if !expectUint(uint64(ev.WireVersion), 1<<0) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 		case "providerId":
 			if ok, h := expectStr(ev.ProviderID, 1<<1); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "pepClientId":
 			if ok, h := expectStr(ev.PepClientID, 1<<2); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "pepPolicyRevision":
 			if ev.PepPolicyRevision <= 0 || !expectUint(uint64(ev.PepPolicyRevision), 1<<3) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 		case "catalogGeneration":
 			if !expectUint(ev.CatalogGeneration, 1<<4) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 		case "catalogDigest":
 			if ok, h := expectStr(ev.CatalogDigest, 1<<5); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "capabilityId":
 			if ok, h := expectStr(ev.CapabilityID, 1<<6); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "capabilityVersion":
 			if !expectUint(ev.CapabilityVersion, 1<<7) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 		case "contractDigest":
 			if ok, h := expectStr(ev.ContractDigest, 1<<8); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "fullMethod":
 			if ok, h := expectStr(ev.FullMethod, 1<<9); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "descriptorDigest":
 			if ok, h := expectStr(ev.DescriptorDigest, 1<<10); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "rpcKind":
 			if ok, h := expectStr(ev.RPCKind, 1<<11); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "resourceType":
 			if ok, h := expectStr(ev.ResourceType, 1<<12); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "resourceId":
 			if ok, h := expectStr(ev.ResourceID, 1<<13); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "messageDigest":
 			if ok, h := expectStr(ev.MessageDigest, 1<<14); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "messageLength":
 			if ev.MessageLength < 0 || !expectUint(uint64(ev.MessageLength), 1<<15) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 		case "forwardedMetadataDigest":
 			if ok, h := expectStr(ev.ForwardedMetadataDigest, 1<<16); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "providerCredentialDigest":
 			if ok, h := expectStr(ev.ProviderCredentialDigest, 1<<17); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "providerCredential":
 			if !mark(1<<18) || i >= len(b) || b[i] != '{' {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			i = skipJSONWS(b, i+1)
 			var credSeen uint8
@@ -513,164 +594,168 @@ func verifyBusinessReceiptFast(b []byte, ev businessDecisionEvidence, action, or
 				ckey, cnext, cesc, csok := scanSimpleJSONString(b, i)
 				if !csok {
 					if cesc {
-						return time.Time{}, false, false
+						return time.Time{}, "", false, false
 					}
-					return time.Time{}, false, true
+					return time.Time{}, "", false, true
 				}
 				i = skipJSONWS(b, cnext)
 				if i >= len(b) || b[i] != ':' {
-					return time.Time{}, false, true
+					return time.Time{}, "", false, true
 				}
 				i = skipJSONWS(b, i+1)
 				switch ckey {
 				case "subject":
 					if credSeen&1 != 0 {
-						return time.Time{}, false, true
+						return time.Time{}, "", false, true
 					}
 					credSeen |= 1
 					v, n, vesc, vsok := scanSimpleJSONString(b, i)
 					if !vsok {
 						if vesc {
-							return time.Time{}, false, false
+							return time.Time{}, "", false, false
 						}
-						return time.Time{}, false, true
+						return time.Time{}, "", false, true
 					}
 					if v == "" {
-						return time.Time{}, false, true
+						return time.Time{}, "", false, true
 					}
+					subject = v
 					i = n
 				case "audience":
 					if credSeen&2 != 0 {
-						return time.Time{}, false, true
+						return time.Time{}, "", false, true
 					}
 					credSeen |= 2
 					v, n, vesc, vsok := scanSimpleJSONString(b, i)
 					if !vsok {
 						if vesc {
-							return time.Time{}, false, false
+							return time.Time{}, "", false, false
 						}
-						return time.Time{}, false, true
+						return time.Time{}, "", false, true
 					}
 					if v == "" {
-						return time.Time{}, false, true
+						return time.Time{}, "", false, true
 					}
 					i = n
 				default:
-					return time.Time{}, false, true
+					return time.Time{}, "", false, true
 				}
 				i = skipJSONWS(b, i)
 				if i >= len(b) {
-					return time.Time{}, false, true
+					return time.Time{}, "", false, true
 				}
 				if b[i] == '}' {
 					i++
 					break
 				}
 				if b[i] != ',' {
-					return time.Time{}, false, true
+					return time.Time{}, "", false, true
 				}
 				i = skipJSONWS(b, i+1)
 			}
 			if credSeen != 3 {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 		case "requestBinding":
 			if ok, h := expectStr(ev.RequestBinding, 1<<19); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "allowed":
 			if !mark(1 << 20) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			bv, n, bok := scanJSONBool(b, i)
 			if !bok {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			allowed = bv
 			i = n
 		case "reason":
 			if !mark(1 << 21) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			v, n, vesc, vsok := scanSimpleJSONString(b, i)
 			if !vsok {
 				if vesc {
-					return time.Time{}, false, false
+					return time.Time{}, "", false, false
 				}
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			reason = v
 			i = n
 		case "actionId":
 			if ok, h := expectStr(action, 1<<22); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "organizationId":
 			if ok, h := expectStr(org, 1<<23); !ok {
-				return time.Time{}, false, h
+				return time.Time{}, "", false, h
 			}
 		case "principalDigest":
 			if !mark(1 << 24) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			v, n, vesc, vsok := scanSimpleJSONString(b, i)
 			if !vsok {
 				if vesc {
-					return time.Time{}, false, false
+					return time.Time{}, "", false, false
 				}
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			if !contracts.IsPrincipalDigest(v) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			i = n
 		case "issuedAt":
 			if !mark(1 << 25) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			v, n, vesc, vsok := scanSimpleJSONString(b, i)
 			if !vsok {
 				if vesc {
-					return time.Time{}, false, false
+					return time.Time{}, "", false, false
 				}
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			issuedText = v
 			i = n
 		case "expiresAt":
 			if !mark(1 << 26) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			v, n, vesc, vsok := scanSimpleJSONString(b, i)
 			if !vsok {
 				if vesc {
-					return time.Time{}, false, false
+					return time.Time{}, "", false, false
 				}
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
 			expiryText = v
 			i = n
 		default:
-			return time.Time{}, false, true
+			return time.Time{}, "", false, true
 		}
 		i = skipJSONWS(b, i)
 		if i >= len(b) {
-			return time.Time{}, false, true
+			return time.Time{}, "", false, true
 		}
 		if b[i] == '}' {
 			i = skipJSONWS(b, i+1)
-			if i != len(b) || seen != allSeen || !allowed || reason == "" {
-				return time.Time{}, false, true
+			if i != len(b) || seen != allSeen || reason == "" {
+				return time.Time{}, "", false, true
 			}
 			issued, e1 := time.Parse(time.RFC3339Nano, issuedText)
 			expiry, e2 := time.Parse(time.RFC3339Nano, expiryText)
 			if e1 != nil || e2 != nil || issued.After(now) || !expiry.After(now) || !expiry.After(issued) || expiry.Sub(issued) > 5*time.Second || expiry.After(catalogExpiry) {
-				return time.Time{}, false, true
+				return time.Time{}, "", false, true
 			}
-			return expiry, true, true
+			if !allowed {
+				return time.Time{}, subject, false, true
+			}
+			return expiry, subject, true, true
 		}
 		if b[i] != ',' {
-			return time.Time{}, false, true
+			return time.Time{}, "", false, true
 		}
 		i = skipJSONWS(b, i+1)
 	}
