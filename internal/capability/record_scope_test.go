@@ -27,7 +27,7 @@ func TestRecordScopeCompositionPreservesOtherRawQuery(t *testing.T) {
 	if err != nil || len(groups) != 2 || groups[1].Join != fexpr.JoinAnd {
 		t.Fatalf("unbound conjunction %q %v", filter, err)
 	}
-	if strings.Contains(filter, "//") || !strings.Contains(filter, `id = "*"`) {
+	if strings.Contains(filter, "//") || !strings.Contains(filter, `id="*"`) {
 		t.Fatal(filter)
 	}
 }
@@ -51,7 +51,7 @@ func TestRecordScopeEmptyAndInvalidDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	q, _ := url.ParseQuery(raw)
-	if q.Get("filter") != "(1 = 0)" {
+	if q.Get("filter") != "(1=0)" {
 		t.Fatal(raw)
 	}
 	for _, s := range []*recordScope{nil, {}, {IDs: []string{"b", "a"}}, {IDs: []string{"a", "a"}}, {IDs: []string{""}}, {IDs: []string{"bad\n"}}} {
@@ -69,13 +69,30 @@ func TestRecordScopeEmptyAndInvalidDecision(t *testing.T) {
 }
 func TestRecordScopeExpressionBound(t *testing.T) {
 	p := testScopePolicy()
-	ids := make([]string, 199)
+	p.MaxIDs = 250
+	ids := make([]string, 250)
 	for i := range ids {
-		ids[i] = strings.Repeat("a", i+1)
+		ids[i] = strings.Repeat("a", (i/26)+1) + string(rune('a'+(i%26)))
+	}
+	// Ensure strictly sorted unique IDs.
+	for i := range ids {
+		ids[i] = strings.Repeat("0", 4-len(string(rune('0'+i/100)))) + string(rune('a'+i/26)) + string(rune('a'+i%26))
 	}
 	raw := "filter=" + url.QueryEscape("name='a' || name='b'")
-	if _, err := applyRecordScope(raw, p, &recordScope{IDs: ids}); err == nil {
-		t.Fatal("201 expressions accepted")
+	if _, err := applyRecordScope(raw, p, &recordScope{IDs: ids}); err != nil {
+		t.Fatalf("250 IDs + 2 client clauses should succeed: %v", err)
+	}
+	// Client filter clauses > 64 must still be rejected.
+	clauses := make([]string, 65)
+	for i := range clauses {
+		clauses[i] = "name='a'"
+	}
+	if _, err := applyRecordScope("filter="+url.QueryEscape(strings.Join(clauses, " || ")), p, &recordScope{IDs: []string{"a"}}); err == nil {
+		t.Fatal("65 client clauses accepted")
+	}
+	// IDs > MaxIDs must be rejected.
+	if _, err := applyRecordScope("", p, &recordScope{IDs: append(ids, "zzz")}); err == nil {
+		t.Fatal("251 IDs accepted when MaxIDs=250")
 	}
 }
 

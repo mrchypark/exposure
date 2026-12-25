@@ -11,13 +11,19 @@ import (
 	"strings"
 )
 
+const (
+	maxResponseAuthRecords        = 2000
+	maxDistinctResponseChildIDs   = 500
+)
+
 type responseAuthorizationPolicy struct {
-	RootKey        string `json:"rootKey"`
-	RecordsPointer string `json:"recordsPointer"`
-	ExpansionField string `json:"expansionField"`
-	QueryParameter string `json:"queryParameter"`
-	MaxDepth       uint64 `json:"maxDepth"`
-	MaxRecords     uint64 `json:"maxRecords"`
+	RootKey            string `json:"rootKey"`
+	RecordsPointer     string `json:"recordsPointer"`
+	ExpansionField     string `json:"expansionField"`
+	QueryParameter     string `json:"queryParameter"`
+	MaxDepth           uint64 `json:"maxDepth"`
+	MaxRecords         uint64 `json:"maxRecords"`
+	UnauthorizedPolicy string `json:"unauthorizedPolicy,omitempty"`
 }
 type responseResource struct {
 	Key           string             `json:"key"`
@@ -102,8 +108,11 @@ func validateResponseAuthorization(c *catalog) error {
 			continue
 		}
 		root, ok := nodes[p.RootKey]
-		if !ok || cap.Query.Mode != "exact" || cap.Method != "GET" || cap.AccessMode != "authorized" || cap.Batch != nil || cap.Request.Body != "none" || cap.Resource == nil || cap.ActionID == nil || *cap.ActionID != root.ActionID || cap.Resource.Type != root.ResourceType || !rootField(p.ExpansionField) || !rootField(p.QueryParameter) || p.MaxDepth == 0 || p.MaxDepth > 6 || p.MaxRecords == 0 || p.MaxRecords > 200 {
+		if !ok || cap.Query.Mode != "exact" || cap.Method != "GET" || cap.AccessMode != "authorized" || cap.Batch != nil || cap.Request.Body != "none" || cap.Resource == nil || cap.ActionID == nil || *cap.ActionID != root.ActionID || cap.Resource.Type != root.ResourceType || !rootField(p.ExpansionField) || !rootField(p.QueryParameter) || p.MaxDepth == 0 || p.MaxDepth > 6 || p.MaxRecords == 0 || p.MaxRecords > maxResponseAuthRecords {
 			return errors.New("invalid response authorization policy")
+		}
+		if p.UnauthorizedPolicy != "" && p.UnauthorizedPolicy != "deny" && p.UnauthorizedPolicy != "omit" {
+			return errors.New("invalid response unauthorizedPolicy")
 		}
 		if p.RecordsPointer != "" && (!strings.HasPrefix(p.RecordsPointer, "/") || !rootField(strings.TrimPrefix(p.RecordsPointer, "/"))) {
 			return errors.New("invalid response records pointer")
@@ -321,4 +330,168 @@ func responseIDValue(value any) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+type uniqueRefKey struct {
+	resourceKey string
+	id          string
+}
+
+type uniqueResponseCheck struct {
+	Action       string
+	ResourceType string
+	ResourceID   string
+}
+
+// dedupeResponseReferences deduplicates collected references by (ResourceKey, ID)
+// and enforces the 500-distinct-child-ID bound.
+func dedupeResponseReferences(c *catalog, refs []responseReference) ([]uniqueResponseCheck, []int, error) {
+	nodes := make(map[string]responseResource, len(c.ResponseResources))
+	for _, node := range c.ResponseResources {
+		nodes[node.Key] = node
+	}
+	indexByKey := make(map[uniqueRefKey]int, len(refs))
+	checks := make([]uniqueResponseCheck, 0, len(refs))
+	refToCheck := make([]int, len(refs))
+	distinctChildren := 0
+	for i, ref := range refs {
+		node, ok := nodes[ref.ResourceKey]
+		if !ok {
+			return nil, nil, errors.New("unknown response resource key")
+		}
+		k := uniqueRefKey{resourceKey: ref.ResourceKey, id: ref.ID}
+		idx, exists := indexByKey[k]
+		if !exists {
+			if ref.ParentIndex != nil {
+				distinctChildren++
+				if distinctChildren > maxDistinctResponseChildIDs {
+					return nil, nil, errors.New("too many distinct expanded child IDs")
+				}
+			}
+			idx = len(checks)
+			indexByKey[k] = idx
+			checks = append(checks, uniqueResponseCheck{
+				Action:       node.ActionID,
+				ResourceType: node.ResourceType,
+				ResourceID:   ref.ID,
+			})
+		}
+		refToCheck[i] = idx
+	}
+	return checks, refToCheck, nil
+}
+
+// redactUnauthorizedExpansions strips unauthorized expanded child objects when
+// unauthorizedPolicy == "omit" while rejecting any unauthorized root record.
+// allowedByRef must align 1:1 with the traversal order of collectResponseReferences.
+func redactUnauthorizedExpansions(c *catalog, cap capability, tree expansionTree, data []byte, allowedByRef []bool) ([]byte, error) {
+	p := cap.ResponseAuthorization
+	if p == nil || tree == nil {
+		return nil, errors.New("invalid redaction state")
+	}
+	var doc any
+	if strictJSON(data, &doc) != nil {
+		return nil, errors.New("invalid response json")
+	}
+	nodes := make(map[string]responseResource, len(c.ResponseResources))
+	for _, node := range c.ResponseResources {
+		nodes[node.Key] = node
+	}
+	var roots []any
+	if p.RecordsPointer == "" {
+		roots = []any{doc}
+	} else {
+		items, ok := batchPointer(doc, p.RecordsPointer)
+		if !ok {
+			return nil, errors.New("missing records pointer")
+		}
+		roots, ok = items.([]any)
+		if !ok {
+			return nil, errors.New("invalid records array")
+		}
+	}
+
+	refIdx := 0
+	var visit func(any, string, expansionTree, bool) (bool, error)
+	visit = func(val any, key string, branch expansionTree, isRoot bool) (bool, error) {
+		if refIdx >= len(allowedByRef) {
+			return false, errors.New("reference allow mask mismatch")
+		}
+		allowed := allowedByRef[refIdx]
+		refIdx++
+		record, ok := val.(map[string]any)
+		if !ok {
+			return false, errors.New("invalid record object")
+		}
+		node := nodes[key]
+		// Always traverse children to stay aligned with collectResponseReferences refIdx,
+		// even if this subtree will be dropped.
+		expanded, exists := record[p.ExpansionField]
+		if exists && expanded != nil {
+			expansions, ok := expanded.(map[string]any)
+			if !ok {
+				return false, errors.New("invalid expansion map")
+			}
+			fields := make([]string, 0, len(expansions))
+			for f := range expansions {
+				fields = append(fields, f)
+			}
+			sort.Strings(fields)
+			for _, field := range fields {
+				subtree := branch[field]
+				target := ""
+				for _, edge := range node.Relations {
+					if edge.Field == field {
+						target = edge.TargetKey
+						break
+					}
+				}
+				rawExp := expansions[field]
+				if rawExp == nil {
+					continue
+				}
+				if arr, isArr := rawExp.([]any); isArr {
+					kept := make([]any, 0, len(arr))
+					for _, elem := range arr {
+						keep, err := visit(elem, target, subtree, false)
+						if err != nil {
+							return false, err
+						}
+						if keep {
+							kept = append(kept, elem)
+						}
+					}
+					expansions[field] = kept
+				} else {
+					keep, err := visit(rawExp, target, subtree, false)
+					if err != nil {
+						return false, err
+					}
+					if !keep {
+						delete(expansions, field)
+					}
+				}
+			}
+		}
+		if isRoot && !allowed {
+			return false, decisionError{403, "forbidden"}
+		}
+		return allowed, nil
+	}
+
+	for _, root := range roots {
+		if _, err := visit(root, p.RootKey, tree, true); err != nil {
+			return nil, err
+		}
+	}
+	if refIdx != len(allowedByRef) {
+		return nil, errors.New("unconsumed reference allow mask")
+	}
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
 }

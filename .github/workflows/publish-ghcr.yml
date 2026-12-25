@@ -14,6 +14,16 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: external
+            target: external
+            tag_suffix: ""
+          - variant: inprocess
+            target: inprocess
+            tag_suffix: "-inprocess"
     permissions:
       contents: read
       packages: write
@@ -25,6 +35,7 @@ jobs:
       - name: Validate release version and record source revision
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          TAG_SUFFIX: ${{ matrix.tag_suffix }}
         run: |
           set -eu
           tag=$RELEASE_TAG
@@ -46,7 +57,7 @@ jobs:
           ' || { echo "Invalid SemVer release tag (optional v prefix; build metadata is unsupported)" >&2; exit 1; }
           revision="$(git rev-parse HEAD)"
           {
-            echo "IMAGE_TAG=$tag"
+            echo "IMAGE_TAG=${tag}${TAG_SUFFIX}"
             echo "SOURCE_REVISION=$revision"
           } >> "$GITHUB_ENV"
 
@@ -58,12 +69,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and publish exposure
+      - name: Build and publish exposure (${{ matrix.variant }})
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ghcr.io/${{ github.repository }}:${{ env.IMAGE_TAG }}
@@ -96,6 +108,7 @@ jobs:
             echo '## GHCR publication verified'
             echo
             echo "- Image: \`$IMAGE\`"
+            echo "- Variant: ${{ matrix.variant }}"
             echo "- Version: $IMAGE_TAG"
             echo "- Revision: $SOURCE_REVISION"
             echo "- Tag: $IMAGE_TAG"

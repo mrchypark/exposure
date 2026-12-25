@@ -32,6 +32,7 @@ import (
 	"github.com/mrchypark/exposure/internal/config"
 	"github.com/mrchypark/exposure/internal/contracts"
 	"github.com/mrchypark/exposure/internal/sink"
+	"github.com/mrchypark/exposure/pkg/pdpbackend"
 )
 
 const credentialDomain = "grant.http-capability.provider-credential.v1"
@@ -175,11 +176,26 @@ type Proxy struct {
 	origin  *url.URL
 	http    *http.Client
 	learner *grpcLearner
+	backend pdpbackend.Backend
 	sink    atomic.Pointer[sink.Sink]
 	sem     chan struct{}
 	mu      sync.RWMutex
 	active  *catalog
 	limiter *authnLimiter
+}
+
+// SetBackend attaches an in-process or custom PDP backend to the proxy.
+// Must be called before serving requests.
+func (p *Proxy) SetBackend(b pdpbackend.Backend) {
+	p.backend = b
+}
+
+// CloseBackend closes the attached PDP backend if any.
+func (p *Proxy) CloseBackend() error {
+	if p.backend != nil {
+		return p.backend.Close()
+	}
+	return nil
 }
 
 // SetSink attaches an optional asynchronous event sink to the proxy.
@@ -215,6 +231,13 @@ func New(cfg config.ProxyConfig, grant string, h *http.Client, maxConcurrent int
 
 // Refresh only replaces a catalog after all immutable bindings were checked.
 func (p *Proxy) Refresh(ctx context.Context) error {
+	if p.backend != nil {
+		b, err := p.backend.HTTPCatalog(ctx, p.cfg.ProviderID)
+		if err != nil {
+			return err
+		}
+		return p.acceptCatalog(b)
+	}
 	if p.learner != nil {
 		b, err := p.learner.catalog(ctx, p.cfg.ProviderID, p.cfg.AppAuthKey)
 		if err != nil {
@@ -409,6 +432,9 @@ func capabilityDigest(c capability) string {
 	return shaBytes(b)
 }
 func (p *Proxy) Ready() bool {
+	if p.backend != nil && !p.backend.IsFresh() {
+		return false
+	}
 	p.mu.RLock()
 	c := p.active
 	p.mu.RUnlock()
@@ -502,12 +528,13 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var authorizedUntil time.Time
 	var actor, verifiedOrg string
+	var scopeResult listAuthzState
 	var proof *responseProof
 	if expansions != nil {
 		proof = &responseProof{requestBinding: randomBinding()}
 	}
 	if cap.AccessMode == "authorized" {
-		if err := p.authorize(r.Context(), r, c, *cap, query, headers, body, resourceValue, evidence, &upstreamQuery, children, &authorizedUntil, proof, &actor, &verifiedOrg); err != nil {
+		if err := p.authorize(r.Context(), r, c, *cap, query, headers, body, resourceValue, evidence, &upstreamQuery, children, &authorizedUntil, proof, &actor, &verifiedOrg, &scopeResult); err != nil {
 			status, code := p.writeDecisionError(w, err)
 			authzDenied := status == http.StatusUnauthorized || status == http.StatusForbidden
 			p.emitHTTPEvent(evSink, r, cap, captures, resourceValue, verifiedOrg, actor, status, code, authzDenied, start)
@@ -525,35 +552,58 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		r = r.WithContext(context.WithValue(r.Context(), authorizationExpiryKey{}, authorizedUntil))
 	}
+	if scopeResult.emptyShortCircuit && cap.RecordScope != nil && cap.RecordScope.ResponseEnvelope != nil {
+		emptyBytes, err := buildSyntheticEmptyEnvelope(cap.RecordScope.ResponseEnvelope, parseListPageRequest(r.URL.RawQuery, cap.RecordScope))
+		if err != nil {
+			errorJSON(w, 502, "dependency_unavailable")
+			p.emitHTTPEvent(evSink, r, cap, captures, resourceValue, verifiedOrg, actor, 502, "dependency_unavailable", false, start)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(emptyBytes)
+		p.emitHTTPEvent(evSink, r, cap, captures, resourceValue, verifiedOrg, actor, http.StatusOK, "", false, start)
+		return
+	}
+	if scopeResult.overflow {
+		status, code, authzDenied := p.executeTier2List(w, r, c, *cap, headers, verifiedOrg, scopeResult.auth, scopeResult.snapshot, expansions)
+		p.emitHTTPEvent(evSink, r, cap, captures, resourceValue, verifiedOrg, actor, status, code, authzDenied, start)
+		return
+	}
 	// Policy evaluates decoded canonical values, but the service receives the
 	// exact original query spelling and order from this same checked request.
-	var responseChecks []func([]byte, http.Header, int) error
+	var responseChecks []func([]byte, http.Header, int) ([]byte, error)
 	if proof != nil {
-		responseChecks = append(responseChecks, func(data []byte, responseHeaders http.Header, status int) error {
+		responseChecks = append(responseChecks, func(data []byte, responseHeaders http.Header, status int) ([]byte, error) {
 			if status >= 400 {
-				return nil
+				return data, nil
 			}
 			if status != 200 {
-				return decisionError{502, "dependency_unavailable"}
+				return nil, decisionError{502, "dependency_unavailable"}
 			}
 			media, _, err := mime.ParseMediaType(responseHeaders.Get("Content-Type"))
 			if err != nil || media != "application/json" {
-				return decisionError{502, "dependency_unavailable"}
+				return nil, decisionError{502, "dependency_unavailable"}
+			}
+			// Use fast in-process / omit-redaction path when omit policy or in-process backend is active.
+			if (cap.ResponseAuthorization != nil && cap.ResponseAuthorization.UnauthorizedPolicy == "omit") || p.backend != nil {
+				return p.enforceResponseExpansion(r.Context(), r, c, *cap, expansions, data, resourceValue, scopeResult.auth, verifiedOrg, scopeResult.snapshot)
 			}
 			refs, err := collectResponseReferences(c, *cap, expansions, data, resourceValue)
 			if err != nil {
-				return decisionError{502, "dependency_unavailable"}
+				return nil, decisionError{502, "dependency_unavailable"}
 			}
 			proof.digest = shaBytes(data)
 			proof.length = uint64(len(data))
 			proof.references = refs
-			if err = p.authorize(r.Context(), r, c, *cap, query, headers, body, resourceValue, evidence, &upstreamQuery, nil, &authorizedUntil, proof, &actor, &verifiedOrg); err != nil {
-				return err
+			if err = p.authorize(r.Context(), r, c, *cap, query, headers, body, resourceValue, evidence, &upstreamQuery, nil, &authorizedUntil, proof, &actor, &verifiedOrg, nil); err != nil {
+				return nil, err
 			}
 			if !authorizedUntil.After(time.Now()) {
-				return decisionError{502, "dependency_unavailable"}
+				return nil, decisionError{502, "dependency_unavailable"}
 			}
-			return nil
+			return data, nil
 		})
 	}
 	status, code, authzDenied := p.forward(w, r, *cap, upstreamQuery, headers, body, responseChecks...)
@@ -987,10 +1037,20 @@ func validScalar(format, v string) bool {
 	return true
 }
 
-func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap capability, query string, headers http.Header, body *preparedBody, resourceID string, evidence map[string]string, upstreamQuery *string, children []batchChild, authorizedUntil *time.Time, proof *responseProof, actorOut, orgOut *string) error {
+type listAuthzState struct {
+	auth              string
+	overflow          bool
+	emptyShortCircuit bool
+	snapshot          *pdpbackend.ScopeSnapshot
+}
+
+func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap capability, query string, headers http.Header, body *preparedBody, resourceID string, evidence map[string]string, upstreamQuery *string, children []batchChild, authorizedUntil *time.Time, proof *responseProof, actorOut, orgOut *string, listState *listAuthzState) error {
 	auth, org, err := extractBearerAndOrg(r, cap.OrganizationContext == "optional")
 	if err != nil {
 		return decisionError{http.StatusUnauthorized, "unauthorized"}
+	}
+	if listState != nil {
+		listState.auth = auth
 	}
 	requestBinding := randomBinding()
 	if proof != nil {
@@ -1027,7 +1087,19 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		return err
 	}
 	var out []byte
-	if p.learner != nil {
+	if p.backend != nil {
+		var statusCode int
+		out, statusCode, err = p.backend.DecideHTTP(ctx, b, auth, org)
+		if statusCode == 401 {
+			return decisionError{401, "unauthorized"}
+		}
+		if statusCode == 403 {
+			return decisionError{403, "forbidden"}
+		}
+		if err != nil {
+			return decisionError{502, "dependency_unavailable"}
+		}
+	} else if p.learner != nil {
 		var statusCode int
 		out, statusCode, err = p.learner.decide(ctx, b, auth, org, p.cfg.AppAuthKey)
 		if statusCode == 401 {
@@ -1164,7 +1236,29 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 		*authorizedUntil = expiry
 		return nil
 	}
-	transformed, err := applyRecordScope(r.URL.RawQuery, cap.RecordScope, d.RecordScope)
+	if cap.RecordScope != nil && d.RecordScope != nil {
+		if p.backend != nil {
+			if snap, snapErr := p.backend.ResolveRecordScope(ctx, auth, org, p.cfg.ProviderID, cap.CapabilityID, cap.Version); snapErr == nil && snap != nil && listState != nil {
+				listState.snapshot = snap
+			}
+		}
+		if d.RecordScope.Overflow {
+			if cap.RecordScope.ResponseEnvelope == nil {
+				return decisionError{502, "dependency_unavailable"}
+			}
+			if listState != nil {
+				listState.overflow = true
+			}
+			*authorizedUntil = expiry
+			return nil
+		}
+		if !d.RecordScope.ContainerAllowed && len(d.RecordScope.IDs) == 0 && cap.RecordScope.ResponseEnvelope != nil && listState != nil {
+			listState.emptyShortCircuit = true
+			*authorizedUntil = expiry
+			return nil
+		}
+	}
+	transformed, err := applyRecordScopeWithOrg(r.URL.RawQuery, cap.RecordScope, d.RecordScope, org)
 	if err != nil {
 		return decisionError{502, "dependency_unavailable"}
 	}
@@ -1175,7 +1269,7 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 
 type authorizationExpiryKey struct{}
 
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, query string, headers http.Header, body *preparedBody, checks ...func([]byte, http.Header, int) error) (int, string, bool) {
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, query string, headers http.Header, body *preparedBody, checks ...func([]byte, http.Header, int) ([]byte, error)) (int, string, bool) {
 	u := *p.origin
 	u.Path = r.URL.Path
 	u.RawPath = r.URL.RawPath
@@ -1250,7 +1344,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		}
 	}
 	for _, check := range checks {
-		if err := check(b, resp.Header, resp.StatusCode); err != nil {
+		var err error
+		b, err = check(b, resp.Header, resp.StatusCode)
+		if err != nil {
 			status, code := p.writeDecisionError(w, err)
 			return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden
 		}

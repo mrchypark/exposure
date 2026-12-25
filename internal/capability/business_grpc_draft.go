@@ -169,7 +169,13 @@ func (d *businessDraft) loadCatalog(ctx context.Context, now time.Time) (*cached
 	if cached != nil && cached.expiresAt.After(time.Now().UTC()) {
 		return cached, nil
 	}
-	rawCatalog, err := d.proxy.learner.grpcCatalog(ctx, d.proxy.cfg.ProviderID, d.proxy.cfg.AppAuthKey)
+	var rawCatalog []byte
+	var err error
+	if d.proxy.backend != nil {
+		rawCatalog, err = d.proxy.backend.GRPCCatalog(ctx, d.proxy.cfg.ProviderID)
+	} else {
+		rawCatalog, err = d.proxy.learner.grpcCatalog(ctx, d.proxy.cfg.ProviderID, d.proxy.cfg.AppAuthKey)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +271,7 @@ func (d *businessDraft) invalidateCatalog(expected *cachedBusinessCatalog) {
 }
 
 func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) {
-	if d.proxy == nil || d.proxy.learner == nil || d.upstream == nil || d.maxBytes <= 0 || d.sem == nil {
+	if d.proxy == nil || (d.proxy.learner == nil && d.proxy.backend == nil) || d.upstream == nil || d.maxBytes <= 0 || d.sem == nil {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
 	evSink := d.proxy.sink.Load()
@@ -288,7 +294,11 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	// spawn a reader goroutine that could outlive the request.
 	deadline, ok := stream.Context().Deadline()
 	now := time.Now()
-	if !ok || !deadline.After(now) || deadline.Sub(now) > d.proxy.learner.timeout {
+	maxDeadline := 5 * time.Second
+	if d.proxy.learner != nil && d.proxy.learner.timeout > 0 {
+		maxDeadline = d.proxy.learner.timeout
+	}
+	if !ok || !deadline.After(now) || deadline.Sub(now) > maxDeadline {
 		return status.Error(codes.DeadlineExceeded, "bounded deadline required")
 	}
 	select {
@@ -403,7 +413,12 @@ func (d *businessDraft) handler(_ any, stream grpc.ServerStream) (retErr error) 
 	if len(wire) > grpcPayloadLimit {
 		return status.Error(codes.Unavailable, "unavailable")
 	}
-	decisionJSON, err := d.proxy.learner.decideGrpc(stream.Context(), wire, auth, org, d.proxy.cfg.AppAuthKey)
+	var decisionJSON []byte
+	if d.proxy.backend != nil {
+		decisionJSON, err = d.proxy.backend.DecideGRPC(stream.Context(), wire, auth, org)
+	} else {
+		decisionJSON, err = d.proxy.learner.decideGrpc(stream.Context(), wire, auth, org, d.proxy.cfg.AppAuthKey)
+	}
 	if err != nil {
 		if status.Code(err) == codes.FailedPrecondition {
 			d.invalidateCatalog(cached)
