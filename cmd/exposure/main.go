@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/mrchypark/exposure/internal/capability"
 	"github.com/mrchypark/exposure/internal/config"
+	"github.com/mrchypark/exposure/internal/sink"
 )
 
 func main() {
@@ -41,6 +43,14 @@ func runCapabilityProxy(cfg config.Config) error {
 	p, err := capability.New(cfg.Proxy, cfg.LearnerURL, proxyHTTPClient(cfg), cfg.MaxConcurrent)
 	if err != nil {
 		return err
+	}
+	eventSink := sink.New(cfg.Sink, nil)
+	if eventSink != nil {
+		p.SetSink(eventSink)
+		defer func() {
+			// Fallback close if startup fails before the graceful shutdown path.
+			_ = eventSink.Close(context.Background())
+		}()
 	}
 	if cfg.LearnerGRPCTarget != "" {
 		if err := p.ConfigureGRPCLearner(cfg.LearnerGRPCTarget, cfg.LearnerGRPCCAFile, cfg.LearnerGRPCServerName, cfg.DependencyTimeout); err != nil {
@@ -88,7 +98,7 @@ func runCapabilityProxy(cfg config.Config) error {
 		}
 	}()
 	data := &http.Server{Addr: cfg.Proxy.DataAddr, Handler: p.Handler(), ReadHeaderTimeout: cfg.ReadHeaderTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout, MaxHeaderBytes: cfg.MaxHeaderBytes}
-	admin := &http.Server{Addr: cfg.Proxy.AdminAddr, Handler: proxyAdmin(p, business, stream), ReadHeaderTimeout: cfg.ReadHeaderTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout, MaxHeaderBytes: cfg.MaxHeaderBytes}
+	admin := &http.Server{Addr: cfg.Proxy.AdminAddr, Handler: proxyAdmin(p, business, stream, eventSink), ReadHeaderTimeout: cfg.ReadHeaderTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout, IdleTimeout: cfg.IdleTimeout, MaxHeaderBytes: cfg.MaxHeaderBytes}
 	errs := make(chan error, 4)
 	serve := func(s *http.Server) {
 		ln, e := net.Listen("tcp", s.Addr)
@@ -131,13 +141,19 @@ func runCapabilityProxy(cfg config.Config) error {
 	go func() { defer wg.Done(); adminErr = admin.Shutdown(shutdown) }()
 	wg.Wait()
 	refreshWG.Wait()
+	var sinkErr error
+	if eventSink != nil {
+		sinkErr = eventSink.Close(shutdown)
+		st := eventSink.Stats()
+		slog.Info("event sink flushed", "enqueued", st.Enqueued, "sent", st.Sent, "dropped", st.Dropped, "failed", st.Failed, "error", sinkErr)
+	}
 	if err != nil && errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
-	return errors.Join(dataErr, adminErr, err)
+	return errors.Join(dataErr, adminErr, sinkErr, err)
 }
 
-func proxyAdmin(p *capability.Proxy, business *capability.BusinessServer, stream *capability.StreamServer) http.Handler {
+func proxyAdmin(p *capability.Proxy, business *capability.BusinessServer, stream *capability.StreamServer, eventSink *sink.Sink) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -161,6 +177,12 @@ func proxyAdmin(p *capability.Proxy, business *capability.BusinessServer, stream
 				return
 			}
 			_, _ = w.Write([]byte(`{"listening":true}`))
+		})
+	}
+	if eventSink != nil {
+		m.HandleFunc("GET /sink-stats", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(eventSink.Stats())
 		})
 	}
 	return m

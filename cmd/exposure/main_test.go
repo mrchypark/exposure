@@ -22,7 +22,7 @@ func TestStreamHealthIsListenerLivenessOnly(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
-			proxyAdmin(nil, nil, tc.stream).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/stream-healthz", nil))
+			proxyAdmin(nil, nil, tc.stream, nil).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/stream-healthz", nil))
 			if w.Code != tc.want {
 				t.Fatalf("status = %d, want %d", w.Code, tc.want)
 			}

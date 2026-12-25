@@ -23,6 +23,26 @@ type Config struct {
 	ReadHeaderTimeout, ReadTimeout, WriteTimeout, IdleTimeout, DependencyTimeout, ShutdownTimeout time.Duration
 	MaxHeaderBytes, MaxResponseBytes, MaxConcurrent                                               int
 	Proxy                                                                                         ProxyConfig
+	Sink                                                                                          SinkConfig
+}
+
+// SinkConfig configures the optional, non-blocking asynchronous event sink.
+// When URL is empty, the sink is completely disabled with zero runtime overhead.
+type SinkConfig struct {
+	URL           string
+	Token         string
+	Kind          string
+	Methods       []string
+	IncludeDenies bool
+	BufferSize    int
+	BatchSize     int
+	FlushInterval time.Duration
+	Timeout       time.Duration
+}
+
+// Enabled reports whether the event sink is configured.
+func (c SinkConfig) Enabled() bool {
+	return c.URL != ""
 }
 
 // ProxyConfig is deliberately deployment-local. In particular, Origin is not
@@ -174,7 +194,138 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("provider origin: %w", err)
 		}
 	}
+	sinkCfg, err := loadSinkConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	c.Sink = sinkCfg
 	return c, nil
+}
+
+func loadSinkConfig() (SinkConfig, error) {
+	rawURL := os.Getenv("EXPOSURE_SINK_URL")
+	if rawURL == "" {
+		return SinkConfig{}, nil
+	}
+	if err := validateSinkURL(rawURL); err != nil {
+		return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_URL: %w", err)
+	}
+	sc := SinkConfig{
+		URL:           rawURL,
+		Kind:          env("EXPOSURE_SINK_KIND", "audit"),
+		Methods:       []string{"POST", "PUT", "PATCH", "DELETE"},
+		IncludeDenies: true,
+		BufferSize:    1024,
+		BatchSize:     64,
+		FlushInterval: time.Second,
+		Timeout:       5 * time.Second,
+	}
+	if len(sc.Kind) == 0 || len(sc.Kind) > 64 || strings.IndexFunc(sc.Kind, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_')
+	}) >= 0 {
+		return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_KIND must be 1..64 ASCII token characters")
+	}
+	tokEnv := os.Getenv("EXPOSURE_SINK_TOKEN")
+	tokFile := os.Getenv("EXPOSURE_SINK_TOKEN_FILE")
+	if tokEnv != "" && tokFile != "" {
+		return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_TOKEN and EXPOSURE_SINK_TOKEN_FILE are mutually exclusive")
+	}
+	if tokFile != "" {
+		b, err := os.ReadFile(tokFile)
+		if err != nil {
+			return SinkConfig{}, fmt.Errorf("cannot read sink token file")
+		}
+		sc.Token = strings.TrimSpace(string(b))
+	} else {
+		sc.Token = tokEnv
+	}
+	if sc.Token != "" && strings.IndexFunc(sc.Token, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
+		return SinkConfig{}, fmt.Errorf("sink token must contain printable ASCII without whitespace")
+	}
+	if v := os.Getenv("EXPOSURE_SINK_METHODS"); v != "" {
+		parts := strings.Split(v, ",")
+		methods := make([]string, 0, len(parts))
+		seen := make(map[string]bool, len(parts))
+		for _, p := range parts {
+			m := strings.ToUpper(strings.TrimSpace(p))
+			if m == "" {
+				continue
+			}
+			if m != "*" && strings.IndexFunc(m, func(r rune) bool { return r < 'A' || r > 'Z' }) >= 0 {
+				return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_METHODS contains invalid HTTP method")
+			}
+			if !seen[m] {
+				seen[m] = true
+				methods = append(methods, m)
+			}
+		}
+		if len(methods) == 0 {
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_METHODS must contain at least one method")
+		}
+		sc.Methods = methods
+	}
+	if v := os.Getenv("EXPOSURE_SINK_INCLUDE_DENIES"); v != "" {
+		switch v {
+		case "true":
+			sc.IncludeDenies = true
+		case "false":
+			sc.IncludeDenies = false
+		default:
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_INCLUDE_DENIES must be true or false")
+		}
+	}
+	if v := os.Getenv("EXPOSURE_SINK_BUFFER_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 65536 {
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_BUFFER_SIZE must be between 1 and 65536")
+		}
+		sc.BufferSize = n
+	}
+	if v := os.Getenv("EXPOSURE_SINK_BATCH_SIZE"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1000 {
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_BATCH_SIZE must be between 1 and 1000")
+		}
+		sc.BatchSize = n
+	}
+	if v := os.Getenv("EXPOSURE_SINK_FLUSH_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 10*time.Millisecond || d > time.Minute {
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_FLUSH_INTERVAL must be between 10ms and 1m")
+		}
+		sc.FlushInterval = d
+	}
+	if v := os.Getenv("EXPOSURE_SINK_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 100*time.Millisecond || d > time.Minute {
+			return SinkConfig{}, fmt.Errorf("EXPOSURE_SINK_TIMEOUT must be between 100ms and 1m")
+		}
+		sc.Timeout = d
+	}
+	return sc, nil
+}
+
+func validateSinkURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || raw == "" || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("must be a canonical HTTP(S) URL without credentials, query, or fragment")
+	}
+	if strings.IndexFunc(raw, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
+		return fmt.Errorf("must contain only printable ASCII")
+	}
+	origin := u.Scheme + "://" + u.Host
+	if err := validateFixedOrigin(origin); err != nil {
+		return err
+	}
+	if strings.Contains(u.Path, "\\") || strings.Contains(u.Path, "//") {
+		return fmt.Errorf("must use a clean path")
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("must not contain dot path segments")
+		}
+	}
+	return nil
 }
 
 func (c ProxyConfig) ValidateUpstreamAuthorization() error {
