@@ -46,8 +46,9 @@ type streamPilot struct {
 }
 
 func newStreamPilot(p *Proxy, target, method string, descriptor []byte, digest, provider, org, action, resource, resourceKey string, selectors []string, fixed map[string]string, limit, maxFrames int) (*streamPilot, error) {
+	hasPDP := p != nil && ((p.learner != nil && p.learner.timeout > 0 && p.cfg.AppAuthKey != "") || p.backend != nil)
 	if !loopbackAddress(target, false) ||
-		p == nil || p.learner == nil || p.learner.timeout <= 0 || provider == "" || provider != p.cfg.ProviderID || p.cfg.AppAuthKey == "" ||
+		!hasPDP || provider == "" || provider != p.cfg.ProviderID ||
 		org == "" || action == "" || resource == "" ||
 		limit <= 0 || limit > streamResponseWireMax || maxFrames <= 0 || maxFrames > streamMaxFrames || len(selectors) == 0 || len(selectors) > 8 || len(fixed) == 0 {
 		return nil, errors.New("invalid isolated stream configuration")
@@ -134,6 +135,12 @@ func (s *streamPilot) server() *grpc.Server {
 }
 
 func (s *streamPilot) handler(_ any, stream grpc.ServerStream) error {
+	if s.proxy == nil || (s.proxy.learner == nil && s.proxy.backend == nil) {
+		return status.Error(codes.Unavailable, "unavailable")
+	}
+	if s.proxy.backend != nil && !s.proxy.backend.IsFresh() {
+		return status.Error(codes.Unavailable, "unavailable")
+	}
 	deadline, ok := stream.Context().Deadline()
 	now := time.Now()
 	if !ok || !deadline.After(now) || deadline.Sub(now) > 3*time.Second {
@@ -274,7 +281,15 @@ func (s *streamPilot) check(ctx context.Context, auth, org, resourceID string) e
 	body = append(body, resourceID...)
 	body = append(body, '"')
 	body = append(body, s.checkSuffix...)
-	decisionJSON, err := s.proxy.learner.batchCheckProviderUser(ctx, s.provider, body, auth, org, s.proxy.cfg.AppAuthKey)
+	var (
+		decisionJSON []byte
+		err          error
+	)
+	if s.proxy.backend != nil {
+		decisionJSON, err = s.proxy.backend.BatchCheckProviderUser(ctx, s.provider, body, auth, org)
+	} else {
+		decisionJSON, err = s.proxy.learner.batchCheckProviderUser(ctx, s.provider, body, auth, org, s.proxy.cfg.AppAuthKey)
+	}
 	if err != nil {
 		return status.Error(codes.Unavailable, "authorization unavailable")
 	}

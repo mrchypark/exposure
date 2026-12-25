@@ -21,7 +21,30 @@ type Config struct {
 	ReadHeaderTimeout, ReadTimeout, WriteTimeout, IdleTimeout, DependencyTimeout, ShutdownTimeout time.Duration
 	MaxHeaderBytes, MaxResponseBytes, MaxConcurrent                                               int
 	Proxy                                                                                         ProxyConfig
+	InProcess                                                                                     InProcessConfig
 	Sink                                                                                          SinkConfig
+}
+
+// InProcessConfig configures an embedded Grant pkg/pdp partition learner and
+// local JWKS verifier. Enabled when PartitionEndpoint is non-empty.
+type InProcessConfig struct {
+	PartitionEndpoint  string
+	PartitionToken     string
+	DataDir            string
+	RefreshInterval    time.Duration
+	LongPollWait       time.Duration
+	MaxStaleness       time.Duration
+	AllowInsecureHTTP  bool
+	JWKSURL            string
+	JWTIssuer          string
+	JWTAudience        string
+	JWTClientID        string
+	JWKSCacheTTLSecond uint64
+}
+
+// Enabled reports whether in-process Grant PDP mode is configured.
+func (c InProcessConfig) Enabled() bool {
+	return c.PartitionEndpoint != ""
 }
 
 // SinkConfig configures the optional, non-blocking asynchronous event sink.
@@ -129,7 +152,19 @@ func Load() (Config, error) {
 			*item.target = d
 		}
 	}
-	if c.LearnerGRPCTarget == "" {
+	inProcCfg, err := loadInProcessConfig()
+	if err != nil {
+		return Config{}, err
+	}
+	c.InProcess = inProcCfg
+	if c.InProcess.Enabled() {
+		if !c.Proxy.Enabled {
+			return Config{}, fmt.Errorf("in-process PDP requires capability proxy mode")
+		}
+		if c.LearnerURL != "" || c.LearnerGRPCTarget != "" || c.LearnerGRPCCAFile != "" || c.LearnerGRPCServerName != "" {
+			return Config{}, fmt.Errorf("in-process PDP cannot be combined with external learner URL or gRPC target")
+		}
+	} else if c.LearnerGRPCTarget == "" {
 		if c.LearnerGRPCCAFile != "" || c.LearnerGRPCServerName != "" {
 			return Config{}, fmt.Errorf("gRPC TLS settings require a target")
 		}
@@ -159,11 +194,11 @@ func Load() (Config, error) {
 			}
 		}
 	}
-	if c.BusinessGRPCFile != "" && (!c.Proxy.Enabled || c.LearnerGRPCTarget == "") {
-		return Config{}, fmt.Errorf("business gRPC requires capability mode and gRPC learner")
+	if c.BusinessGRPCFile != "" && (!c.Proxy.Enabled || (c.LearnerGRPCTarget == "" && !c.InProcess.Enabled())) {
+		return Config{}, fmt.Errorf("business gRPC requires capability mode and gRPC or in-process PDP")
 	}
-	if c.StreamGRPCFile != "" && (!c.Proxy.Enabled || c.LearnerGRPCTarget == "") {
-		return Config{}, fmt.Errorf("stream gRPC requires capability mode and gRPC learner")
+	if c.StreamGRPCFile != "" && (!c.Proxy.Enabled || (c.LearnerGRPCTarget == "" && !c.InProcess.Enabled())) {
+		return Config{}, fmt.Errorf("stream gRPC requires capability mode and gRPC or in-process PDP")
 	}
 	if c.DependencyTimeout >= c.WriteTimeout {
 		return Config{}, fmt.Errorf("dependency timeout must be below write timeout")
@@ -179,8 +214,8 @@ func Load() (Config, error) {
 		if err := c.Proxy.ValidateUpstreamAuthorization(); err != nil {
 			return Config{}, err
 		}
-		if c.Proxy.ProviderID == "" || c.Proxy.PepClientID == "" || c.Proxy.AppAuthKey == "" || c.Proxy.AuthnLimiterKey == "" || !contracts.IsDigest(c.Proxy.ExpectedCatalogDigest) {
-			return Config{}, fmt.Errorf("proxy provider ID, PEP client ID, app auth key, limiter key, and expected catalog digest are required")
+		if c.Proxy.ProviderID == "" || c.Proxy.PepClientID == "" || (!c.InProcess.Enabled() && c.Proxy.AppAuthKey == "") || c.Proxy.AuthnLimiterKey == "" || !contracts.IsDigest(c.Proxy.ExpectedCatalogDigest) {
+			return Config{}, fmt.Errorf("proxy provider ID, PEP client ID, app auth key (external mode), limiter key, and expected catalog digest are required")
 		}
 		if c.Proxy.AuthorizationMode != "forward-user" && c.Proxy.AuthorizationMode != "service-token" {
 			return Config{}, fmt.Errorf("proxy requires an explicit provider authorization mode")
@@ -198,6 +233,109 @@ func Load() (Config, error) {
 	}
 	c.Sink = sinkCfg
 	return c, nil
+}
+
+func loadInProcessConfig() (InProcessConfig, error) {
+	ep := strings.TrimSpace(os.Getenv("EXPOSURE_GRANT_PARTITION_ENDPOINT"))
+	if ep == "" {
+		return InProcessConfig{}, nil
+	}
+	if err := validateSinkURL(ep); err != nil {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_ENDPOINT: %w", err)
+	}
+	allowInsecureRaw := strings.TrimSpace(os.Getenv("EXPOSURE_GRANT_PARTITION_ALLOW_INSECURE_HTTP"))
+	allowInsecure := false
+	switch allowInsecureRaw {
+	case "", "false":
+	case "true":
+		allowInsecure = true
+	default:
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_ALLOW_INSECURE_HTTP must be true or false")
+	}
+	cfg := InProcessConfig{
+		PartitionEndpoint:  ep,
+		DataDir:            strings.TrimSpace(os.Getenv("EXPOSURE_GRANT_PARTITION_DATA_DIR")),
+		RefreshInterval:    5 * time.Second,
+		LongPollWait:       10 * time.Second,
+		MaxStaleness:       30 * time.Second,
+		AllowInsecureHTTP:  allowInsecure,
+		JWKSURL:            strings.TrimSpace(os.Getenv("EXPOSURE_JWT_JWKS_URL")),
+		JWTIssuer:          strings.TrimSpace(os.Getenv("EXPOSURE_JWT_ISSUER")),
+		JWTAudience:        strings.TrimSpace(os.Getenv("EXPOSURE_JWT_AUDIENCE")),
+		JWTClientID:        strings.TrimSpace(os.Getenv("EXPOSURE_JWT_CLIENT_ID")),
+		JWKSCacheTTLSecond: 300,
+	}
+	if u, err := url.Parse(ep); err == nil && u.Scheme != "https" {
+		ip := net.ParseIP(u.Hostname())
+		if (ip == nil || !ip.IsLoopback()) && !cfg.AllowInsecureHTTP {
+			return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_ENDPOINT requires https unless targeting literal loopback or EXPOSURE_GRANT_PARTITION_ALLOW_INSECURE_HTTP=true")
+		}
+	}
+	tokEnv := os.Getenv("EXPOSURE_GRANT_PARTITION_TOKEN")
+	tokFile := os.Getenv("EXPOSURE_GRANT_PARTITION_TOKEN_FILE")
+	if tokEnv != "" && tokFile != "" {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_TOKEN and EXPOSURE_GRANT_PARTITION_TOKEN_FILE are mutually exclusive")
+	}
+	if tokFile != "" {
+		b, err := os.ReadFile(tokFile)
+		if err != nil {
+			return InProcessConfig{}, fmt.Errorf("cannot read partition token file")
+		}
+		cfg.PartitionToken = strings.TrimSpace(string(b))
+		if cfg.PartitionToken == "" {
+			return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_TOKEN_FILE must not be empty")
+		}
+	} else {
+		cfg.PartitionToken = strings.TrimSpace(tokEnv)
+	}
+	if cfg.PartitionToken != "" && strings.IndexFunc(cfg.PartitionToken, func(r rune) bool { return r <= 0x20 || r >= 0x7f }) >= 0 {
+		return InProcessConfig{}, fmt.Errorf("partition token must contain printable ASCII without whitespace")
+	}
+	for _, item := range []struct {
+		name   string
+		target *time.Duration
+	}{
+		{"EXPOSURE_GRANT_PARTITION_REFRESH_INTERVAL", &cfg.RefreshInterval},
+		{"EXPOSURE_GRANT_PARTITION_LONG_POLL_WAIT", &cfg.LongPollWait},
+		{"EXPOSURE_GRANT_PARTITION_MAX_STALENESS", &cfg.MaxStaleness},
+	} {
+		if v := os.Getenv(item.name); v != "" {
+			d, err := time.ParseDuration(v)
+			if err != nil || d < 0 {
+				return InProcessConfig{}, fmt.Errorf("%s: invalid duration", item.name)
+			}
+			*item.target = d
+		}
+	}
+	if cfg.RefreshInterval <= 0 {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_REFRESH_INTERVAL must be positive")
+	}
+	if cfg.MaxStaleness <= 0 || cfg.MaxStaleness > 24*time.Hour {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_GRANT_PARTITION_MAX_STALENESS must be between 1ns and 24h")
+	}
+	if cfg.RefreshInterval+cfg.LongPollWait >= cfg.MaxStaleness {
+		return InProcessConfig{}, fmt.Errorf("partition refreshInterval + longPollWait must be less than maxStaleness")
+	}
+	if v := os.Getenv("EXPOSURE_JWT_JWKS_CACHE_TTL_SECONDS"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 64)
+		if err != nil || n == 0 {
+			return InProcessConfig{}, fmt.Errorf("EXPOSURE_JWT_JWKS_CACHE_TTL_SECONDS must be positive")
+		}
+		cfg.JWKSCacheTTLSecond = n
+	}
+	if err := validateSinkURL(cfg.JWKSURL); err != nil {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_JWT_JWKS_URL: %w", err)
+	}
+	if u, err := url.Parse(cfg.JWKSURL); err == nil && u.Scheme != "https" {
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return InProcessConfig{}, fmt.Errorf("EXPOSURE_JWT_JWKS_URL requires https unless targeting literal loopback")
+		}
+	}
+	if cfg.JWTIssuer == "" {
+		return InProcessConfig{}, fmt.Errorf("EXPOSURE_JWT_ISSUER is required for in-process PDP mode")
+	}
+	return cfg, nil
 }
 
 func loadSinkConfig() (SinkConfig, error) {

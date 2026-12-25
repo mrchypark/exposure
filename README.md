@@ -193,6 +193,40 @@ concurrency limits have fail-closed defaults in `internal/config`.
 are per-process, not cluster-wide quotas. Peer entries expire after one hour;
 the bounded 4,096-entry map evicts its deterministic least-recently-used entry.
 
+## Dual PDP modes & separated builds
+
+Exposure ships as two separated builds sharing the same PEP runtime:
+
+| Variant | Build command | Container target / tag | PDP mode |
+| :--- | :--- | :--- | :--- |
+| **External / Sidecar** (default) | `go build ./cmd/exposure` | `docker build --target external .` (`:<tag>`) | Remote/sidecar Grant (`EXPOSURE_GRANT_LEARNER_URL` or `EXPOSURE_GRANT_GRPC_TARGET`); zero Grant/Rhiza dependencies in root `go.mod`. |
+| **In-Process (`pkg/pdp`)** | `(cd cmd/exposure-inprocess && go build .)` | `docker build --target inprocess .` (`:<tag>-inprocess`) | Embeds `github.com/mrchypark/grant/pkg/pdp` directly (`EXPOSURE_GRANT_PARTITION_*`, `EXPOSURE_JWT_*`). |
+
+Running the external binary with `EXPOSURE_GRANT_PARTITION_ENDPOINT` configured
+fails closed at startup with an explicit error directing operators to the
+`exposure-inprocess` build.
+
+### High-speed per-record list authorization (Tier 0 / 1 / 2)
+
+For `GET` list capabilities with `recordScope`, Exposure preserves the public
+list URL and executes a 3-tier adaptive plan across both in-process and sidecar
+modes:
+
+- **Tier 0 (`containerAllowed` / `Empty`)**: pushes only `tenantField="<verifiedOrg>"`
+  (0 IDs) when container-level access is granted, or short-circuits empty scopes
+  with a synthetic empty envelope when `responseEnvelope` is configured.
+- **Tier 1 (`query_grammar`, `1..250` IDs)**: renders compact `fexpr`
+  (`id="a"||id="b"`) via `FilterGrammar`, decoupling client filter clauses
+  (`<= 64`) from `maxIds` (`<= 250`).
+- **Tier 2 (`response_filter`, `overflow: true`)**: streams upstream batches
+  filtered via in-process `ScopeSnapshot.IDSet` / `UserBatchCheck` or sidecar
+  `BatchCheckProviderUser` (plus Mode 2B bounded chunked k-way merge when
+  single-tenant), never leaking unfiltered upstream `totalItems` (emitting
+  `totalItems: -1, totalPages: -1` + `X-Exposure-Total-Skipped: true` on
+  `totalOverflowMode: "sentinel"`).
+- **`?expand=` redaction (`unauthorizedPolicy: "omit"`)**: strips only
+  unauthorized expanded child objects while preserving authorized parent rows.
+
 ## Optional event sink
 
 Exposure supports an optional, non-blocking, fail-open asynchronous HTTP batch

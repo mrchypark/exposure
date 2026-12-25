@@ -130,7 +130,7 @@ func (g *grpcLearner) decideGrpc(ctx context.Context, evidence []byte, authoriza
 	if err != nil {
 		return nil, err
 	}
-	if len(r.GetDecisionJson()) > 64<<10 {
+	if len(r.GetDecisionJson()) > 1<<20 {
 		return nil, fmt.Errorf("decision exceeds limit")
 	}
 	return r.GetDecisionJson(), nil
@@ -151,7 +151,7 @@ func (g *grpcLearner) batchCheckProviderUser(ctx context.Context, provider strin
 	if err != nil {
 		return nil, err
 	}
-	if len(r.GetDecisionJson()) > 64<<10 {
+	if len(r.GetDecisionJson()) > 1<<20 {
 		return nil, fmt.Errorf("decision exceeds limit")
 	}
 	return r.GetDecisionJson(), nil

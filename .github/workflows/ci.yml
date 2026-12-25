@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  verify-external:
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -18,14 +18,14 @@ jobs:
       - uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32
         with:
           go-version-file: go.mod
-      - name: Verify Go build and tests
+      - name: Verify external Go build and tests
         run: |
           sh ./deploy/verify-runtime-tools.sh
           go test ./...
           go test -race ./...
           go vet ./...
           go build -o /tmp/exposure ./cmd/exposure
-          docker build --check .
+          docker build --check --target external .
           sha256sum /tmp/exposure > /tmp/exposure.sha256
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -33,5 +33,33 @@ jobs:
           path: |
             /tmp/exposure
             /tmp/exposure.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-inprocess:
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32
+        with:
+          go-version-file: cmd/exposure-inprocess/go.mod
+      - name: Verify in-process Go build and tests
+        run: |
+          cd cmd/exposure-inprocess
+          go test ./...
+          go test -race ./...
+          go vet ./...
+          go build -o /tmp/exposure-inprocess .
+          cd ../..
+          docker build --check --target inprocess .
+          sha256sum /tmp/exposure-inprocess > /tmp/exposure-inprocess.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: exposure-inprocess-linux-amd64-${{ github.sha }}
+          path: |
+            /tmp/exposure-inprocess
+            /tmp/exposure-inprocess.sha256
           if-no-files-found: error
           retention-days: 7
