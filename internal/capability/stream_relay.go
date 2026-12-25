@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mrchypark/exposure/pkg/pdpbackend"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -275,6 +276,28 @@ type streamCheckResponse struct {
 }
 
 func (s *streamPilot) check(ctx context.Context, auth, org, resourceID string) error {
+	if direct, ok := s.proxy.backend.(pdpbackend.DirectBatchChecker); ok {
+		one := [1]pdpbackend.UserCheck{{Action: s.action, ResourceType: s.resource, ResourceID: resourceID}}
+		res, err := direct.BatchCheckUserDirect(ctx, s.provider, one[:], auth, org)
+		if err != nil {
+			switch status.Code(err) {
+			case codes.Unauthenticated:
+				return status.Error(codes.Unauthenticated, "unauthorized")
+			case codes.PermissionDenied:
+				return status.Error(codes.PermissionDenied, "denied")
+			case codes.DeadlineExceeded:
+				return status.Error(codes.DeadlineExceeded, "timeout")
+			}
+			return status.Error(codes.Unavailable, "authorization unavailable")
+		}
+		if len(res) != 1 {
+			return status.Error(codes.Unavailable, "authorization unavailable")
+		}
+		if !res[0] {
+			return status.Error(codes.PermissionDenied, "denied")
+		}
+		return nil
+	}
 	var stack [256]byte
 	body := append(stack[:0], s.checkPrefix...)
 	body = append(body, '"')

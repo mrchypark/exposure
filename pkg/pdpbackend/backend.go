@@ -37,6 +37,20 @@ func (s *ScopeSnapshot) HasID(resourceID string) bool {
 	return ok
 }
 
+// UserCheck represents a single user-mode authorization check passed directly
+// to an in-process PDP without JSON marshaling overhead.
+type UserCheck struct {
+	Action       string
+	ResourceType string
+	ResourceID   string
+}
+
+// DirectBatchChecker is an optional fast-path interface implemented by
+// in-process backends to evaluate user batch checks without JSON round-tripping.
+type DirectBatchChecker interface {
+	BatchCheckUserDirect(ctx context.Context, providerID string, checks []UserCheck, auth, org string) ([]bool, error)
+}
+
 // Backend abstracts Grant catalog retrieval, HTTP/gRPC capability decisions,
 // user batch checks, and optional in-process scope/response fast paths.
 type Backend interface {
