@@ -116,7 +116,7 @@ func TestPocketBaseGrantScopedList(t *testing.T) {
 	catalog := &catalog{SchemaVersion: 1, ProviderID: f.ProviderID, Generation: 2, Capabilities: []capability{cap, alias}}
 	// Explicit synthetic file permissions exercise multipart and binary transport
 	// against real Grant, independently of the controlled-PDP transport fixture.
-	code, _ = request("PUT", f.VoterURL+"/api/v1/admin/providers/"+f.ProviderID+"/actions", map[string]any{"actions": []map[string]any{{"id": "plant.read", "code": "plant.read", "name": "Read plant", "riskLevel": "low", "visibilityGranting": false, "grantableToApplications": true}, {"id": "file.read", "code": "file.read", "name": "Fixture file read", "riskLevel": "low", "visibilityGranting": false, "grantableToApplications": true}, {"id": "file.write", "code": "file.write", "name": "Fixture file write", "riskLevel": "low", "visibilityGranting": false, "grantableToApplications": true}}}, false)
+	code, _ = request("PUT", f.VoterURL+"/api/v1/admin/providers/"+f.ProviderID+"/actions", map[string]any{"actions": []map[string]any{{"id": "plant.read", "code": "plant.read", "name": "Read plant", "riskLevel": "low", "grantableToApplications": true}, {"id": "file.read", "code": "file.read", "name": "Fixture file read", "riskLevel": "low", "grantableToApplications": true}, {"id": "file.write", "code": "file.write", "name": "Fixture file write", "riskLevel": "low", "grantableToApplications": true}}}, false)
 	if code != 200 {
 		t.Fatalf("file actions status%d", code)
 	}
