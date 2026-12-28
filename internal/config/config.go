@@ -76,9 +76,36 @@ type ProxyConfig struct {
 	DataAddr, AdminAddr                                                string
 	ProviderID, PepClientID, Origin, ExpectedCatalogDigest, AppAuthKey string
 	AuthnLimiterKey                                                    string
+	OAuthProtectedResourceMetadataURL                                  string
 	MaxRequestBytes, MaxResponseBytes                                  int64
 	PublicAuthnGlobalCapacity, PublicAuthnPeerCapacity                 int
 	PublicAuthnGlobalRefill, PublicAuthnPeerRefill                     time.Duration
+}
+
+// ValidateOAuthProtectedResourceMetadataURL validates the optional RFC 9728
+// protected resource metadata URL advertised in 401 WWW-Authenticate headers.
+func (c ProxyConfig) ValidateOAuthProtectedResourceMetadataURL() error {
+	raw := c.OAuthProtectedResourceMetadataURL
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > 2048 {
+		return fmt.Errorf("EXPOSURE_OAUTH_PROTECTED_RESOURCE_METADATA_URL must be at most 2048 bytes")
+	}
+	if err := validateSinkURL(raw); err != nil {
+		return fmt.Errorf("EXPOSURE_OAUTH_PROTECTED_RESOURCE_METADATA_URL: %w", err)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("EXPOSURE_OAUTH_PROTECTED_RESOURCE_METADATA_URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("EXPOSURE_OAUTH_PROTECTED_RESOURCE_METADATA_URL requires https unless targeting literal loopback")
+		}
+	}
+	return nil
 }
 
 func Load() (Config, error) {
@@ -118,6 +145,7 @@ func Load() (Config, error) {
 		ProviderID: os.Getenv("EXPOSURE_PROVIDER_ID"), PepClientID: os.Getenv("EXPOSURE_PEP_CLIENT_ID"),
 		Origin: os.Getenv("EXPOSURE_PROVIDER_ORIGIN"), ExpectedCatalogDigest: os.Getenv("EXPOSURE_EXPECTED_CATALOG_DIGEST"),
 		AppAuthKey: os.Getenv("EXPOSURE_GRANT_APP_AUTH_KEY"), AuthnLimiterKey: os.Getenv("EXPOSURE_AUTHN_LIMITER_KEY"),
+		OAuthProtectedResourceMetadataURL: os.Getenv("EXPOSURE_OAUTH_PROTECTED_RESOURCE_METADATA_URL"),
 		MaxRequestBytes: int64(c.MaxResponseBytes), MaxResponseBytes: int64(c.MaxResponseBytes),
 		PublicAuthnGlobalCapacity: 64, PublicAuthnPeerCapacity: 8, PublicAuthnGlobalRefill: time.Second, PublicAuthnPeerRefill: time.Second,
 	}
@@ -212,6 +240,9 @@ func Load() (Config, error) {
 			c.Proxy.UpstreamToken = strings.TrimSpace(string(b))
 		}
 		if err := c.Proxy.ValidateUpstreamAuthorization(); err != nil {
+			return Config{}, err
+		}
+		if err := c.Proxy.ValidateOAuthProtectedResourceMetadataURL(); err != nil {
 			return Config{}, err
 		}
 		if c.Proxy.ProviderID == "" || c.Proxy.PepClientID == "" || (!c.InProcess.Enabled() && c.Proxy.AppAuthKey == "") || c.Proxy.AuthnLimiterKey == "" || !contracts.IsDigest(c.Proxy.ExpectedCatalogDigest) {
