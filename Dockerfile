@@ -2,7 +2,7 @@
 ARG BUILDPLATFORM
 
 # --- External / Sidecar build (default; zero Grant/Rhiza dependencies) ---
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 ARG TARGETOS
 ARG TARGETARCH
 WORKDIR /src
