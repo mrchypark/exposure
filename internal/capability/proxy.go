@@ -171,17 +171,18 @@ type responsePolicy struct {
 }
 
 type Proxy struct {
-	cfg     config.ProxyConfig
-	grant   string
-	origin  *url.URL
-	http    *http.Client
-	learner *grpcLearner
-	backend pdpbackend.Backend
-	sink    atomic.Pointer[sink.Sink]
-	sem     chan struct{}
-	mu      sync.RWMutex
-	active  *catalog
-	limiter *authnLimiter
+	cfg             config.ProxyConfig
+	grant           string
+	origin          *url.URL
+	http            *http.Client
+	learner         *grpcLearner
+	backend         pdpbackend.Backend
+	sink            atomic.Pointer[sink.Sink]
+	sem             chan struct{}
+	mu              sync.RWMutex
+	active          *catalog
+	limiter         *authnLimiter
+	wwwAuthenticate string
 }
 
 // SetBackend attaches an in-process or custom PDP backend to the proxy.
@@ -222,11 +223,18 @@ func New(cfg config.ProxyConfig, grant string, h *http.Client, maxConcurrent int
 	if err := cfg.ValidateUpstreamAuthorization(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateOAuthProtectedResourceMetadataURL(); err != nil {
+		return nil, err
+	}
 	origin, err := url.Parse(cfg.Origin)
 	if err != nil {
 		return nil, err
 	}
-	return &Proxy{cfg: cfg, grant: strings.TrimRight(grant, "/"), origin: origin, http: h, sem: make(chan struct{}, maxConcurrent), limiter: &authnLimiter{key: []byte(cfg.AuthnLimiterKey), peers: map[string]tokenBucket{}, globalCapacity: float64(cfg.PublicAuthnGlobalCapacity), peerCapacity: float64(cfg.PublicAuthnPeerCapacity), globalRefill: cfg.PublicAuthnGlobalRefill, peerRefill: cfg.PublicAuthnPeerRefill}}, nil
+	wwwAuth := "Bearer"
+	if cfg.OAuthProtectedResourceMetadataURL != "" {
+		wwwAuth = fmt.Sprintf("Bearer resource_metadata=%q", cfg.OAuthProtectedResourceMetadataURL)
+	}
+	return &Proxy{cfg: cfg, grant: strings.TrimRight(grant, "/"), origin: origin, http: h, sem: make(chan struct{}, maxConcurrent), limiter: &authnLimiter{key: []byte(cfg.AuthnLimiterKey), peers: map[string]tokenBucket{}, globalCapacity: float64(cfg.PublicAuthnGlobalCapacity), peerCapacity: float64(cfg.PublicAuthnPeerCapacity), globalRefill: cfg.PublicAuthnGlobalRefill, peerRefill: cfg.PublicAuthnPeerRefill}, wwwAuthenticate: wwwAuth}, nil
 }
 
 // Refresh only replaces a catalog after all immutable bindings were checked.
@@ -1394,14 +1402,25 @@ type decisionError struct {
 	code   string
 }
 
+func (p *Proxy) wwwAuthenticateHeader() string {
+	if p != nil && p.wwwAuthenticate != "" {
+		return p.wwwAuthenticate
+	}
+	return "Bearer"
+}
+
+func (p *Proxy) errorJSON(w http.ResponseWriter, status int, code string) {
+	errorJSONWithWWWAuthenticate(w, status, code, p.wwwAuthenticateHeader())
+}
+
 func (e decisionError) Error() string { return e.code }
 func (p *Proxy) writeDecisionError(w http.ResponseWriter, e error) (int, string) {
 	var d decisionError
 	if errors.As(e, &d) {
-		errorJSON(w, d.status, d.code)
+		p.errorJSON(w, d.status, d.code)
 		return d.status, d.code
 	}
-	errorJSON(w, 502, "dependency_unavailable")
+	p.errorJSON(w, 502, "dependency_unavailable")
 	return 502, "dependency_unavailable"
 }
 
@@ -1482,10 +1501,17 @@ func extractWorkspaceID(captures map[string]string) string {
 	return ""
 }
 func errorJSON(w http.ResponseWriter, status int, code string) {
+	errorJSONWithWWWAuthenticate(w, status, code, "Bearer")
+}
+
+func errorJSONWithWWWAuthenticate(w http.ResponseWriter, status int, code, wwwAuthenticate string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if status == 401 {
-		w.Header().Set("WWW-Authenticate", "Bearer")
+		if wwwAuthenticate == "" {
+			wwwAuthenticate = "Bearer"
+		}
+		w.Header().Set("WWW-Authenticate", wwwAuthenticate)
 	}
 	w.WriteHeader(status)
 	_, _ = w.Write([]byte(`{"schemaVersion":1,"errorCode":"` + code + `"}`))

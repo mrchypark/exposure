@@ -93,6 +93,10 @@ Set `EXPOSURE_PROXY_ENABLED=true` and supply:
 - `EXPOSURE_PROVIDER_AUTHORIZATION_MODE`: `forward-user` or `service-token`.
 - `EXPOSURE_PROVIDER_TOKEN_FILE`: private file containing the complete raw
   upstream Authorization value, required only for `service-token` mode.
+- `EXPOSURE_OAUTH_PROTECTED_RESOURCE_METADATA_URL` (optional): RFC 9728 OAuth
+  2.0 Protected Resource Metadata URL advertised in `401` responses as
+  `WWW-Authenticate: Bearer resource_metadata="<url>"` (requires `https://`,
+  except literal loopback `127.0.0.1` / `::1`; omitted defaults to `Bearer`).
 
 For an isolated loopback-only business unary gRPC proof, set
 `EXPOSURE_BUSINESS_GRPC_FILE` to a startup-only JSON file. This opt-in requires
