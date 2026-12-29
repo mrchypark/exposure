@@ -487,7 +487,7 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 404, "not_found")
 		return
 	}
-	if connectionNominatedAny(r.Header) || hasAlternateCredential(r) {
+	if connectionNominatedAny(r.Header) || hasAlternateCredential(r, cap.AccessMode) {
 		errorJSON(w, 422, "invalid_request")
 		return
 	}
@@ -510,6 +510,14 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := validateScopeRequest(r.URL.RawQuery, cap.RecordScope); err != nil {
 		errorJSON(w, 422, "invalid_request")
+		return
+	}
+	// OAuth discovery can precede the first valid POST payload. A zero
+	// ContentLength alone does not rule out an unknown-length body.
+	if r.Method == http.MethodPost && cap.AccessMode == "authorized" &&
+		p.cfg.OAuthProtectedResourceMetadataURL != "" && !hasCredential(r) &&
+		r.ContentLength == 0 && len(r.TransferEncoding) == 0 && (r.Body == nil || r.Body == http.NoBody) {
+		p.errorJSON(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 	upstreamQuery := r.URL.RawQuery
@@ -918,9 +926,17 @@ func connectionNominatedAny(h http.Header) bool {
 	}
 	return false
 }
-func hasAlternateCredential(r *http.Request) bool {
-	for n := range r.Header {
+func hasAlternateCredential(r *http.Request, accessMode string) bool {
+	seenMCPSession := false
+	for n, values := range r.Header {
 		lower := strings.ToLower(n)
+		if lower == "mcp-session-id" {
+			if accessMode != "authorized" || seenMCPSession || len(values) != 1 || strings.Contains(values[0], ",") {
+				return true
+			}
+			seenMCPSession = true
+			continue
+		}
 		if lower == "authorization" {
 			continue
 		}
