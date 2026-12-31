@@ -622,8 +622,9 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return data, nil
 		})
 	}
-	status, code, authzDenied := p.forward(w, r, *cap, upstreamQuery, headers, body, responseChecks...)
-	p.emitHTTPEvent(evSink, r, cap, captures, resourceValue, verifiedOrg, actor, status, code, authzDenied, start)
+	if status, code, authzDenied, meta := p.forward(w, r, *cap, upstreamQuery, headers, body, responseChecks...); true {
+		p.emitHTTPEvent(evSink, r, cap, captures, resourceValue, verifiedOrg, actor, status, code, authzDenied, start, meta)
+	}
 }
 
 var pathTokenTable = func() [256]bool {
@@ -1293,7 +1294,32 @@ func (p *Proxy) authorize(ctx context.Context, r *http.Request, c *catalog, cap 
 
 type authorizationExpiryKey struct{}
 
-func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, query string, headers http.Header, body *preparedBody, checks ...func([]byte, http.Header, int) ([]byte, error)) (int, string, bool) {
+type responseMeta struct {
+	resourceID   string
+	resourceType string
+	resourceMime string
+}
+
+func singleHeaderValue(h http.Header, key string) string {
+	vs := h.Values(key)
+	if len(vs) != 1 {
+		return ""
+	}
+	return vs[0]
+}
+
+func extractResponseMeta(h http.Header) responseMeta {
+	if len(h) == 0 {
+		return responseMeta{}
+	}
+	return responseMeta{
+		resourceID:   sink.SanitizeToken(singleHeaderValue(h, "X-Exposure-Resource-ID")),
+		resourceType: sink.SanitizeToken(singleHeaderValue(h, "X-Exposure-Resource-Type")),
+		resourceMime: sink.SanitizeMediaType(singleHeaderValue(h, "X-Exposure-Resource-Mime")),
+	}
+}
+
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, query string, headers http.Header, body *preparedBody, checks ...func([]byte, http.Header, int) ([]byte, error)) (int, string, bool, responseMeta) {
 	u := *p.origin
 	u.Path = r.URL.Path
 	u.RawPath = r.URL.RawPath
@@ -1302,7 +1328,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	req, err := http.NewRequestWithContext(r.Context(), cap.Method, u.String(), body.reader())
 	if err != nil {
 		errorJSON(w, 502, "dependency_unavailable")
-		return 502, "dependency_unavailable", false
+		return 502, "dependency_unavailable", false, responseMeta{}
 	}
 	req.Header = headers.Clone()
 	req.ContentLength = body.length()
@@ -1316,11 +1342,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	req.Header.Set("X-Correlation-ID", randomBinding())
 	if p.backend != nil && !p.backend.IsFresh() {
 		errorJSON(w, http.StatusServiceUnavailable, "not_ready")
-		return http.StatusServiceUnavailable, "not_ready", false
+		return http.StatusServiceUnavailable, "not_ready", false, responseMeta{}
 	}
 	if expiry, ok := r.Context().Value(authorizationExpiryKey{}).(time.Time); ok && !expiry.After(time.Now()) {
 		errorJSON(w, 502, "dependency_unavailable")
-		return 502, "dependency_unavailable", false
+		return 502, "dependency_unavailable", false, responseMeta{}
 	}
 	resp, err := p.http.Do(req)
 	if err != nil {
@@ -1329,14 +1355,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 			// it past the socket.  For mutations, preserve that ambiguity rather
 			// than falsely claiming failure; Exposure never retries it.
 			errorJSON(w, 502, "unknown_outcome")
-			return 502, "unknown_outcome", false
+			return 502, "unknown_outcome", false, responseMeta{}
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			errorJSON(w, 504, "dependency_timeout")
-			return 504, "dependency_timeout", false
+			return 504, "dependency_timeout", false, responseMeta{}
 		}
 		errorJSON(w, 502, "dependency_unavailable")
-		return 502, "dependency_unavailable", false
+		return 502, "dependency_unavailable", false, responseMeta{}
 	}
 	defer resp.Body.Close()
 	allowedStatus := resp.StatusCode >= 200 && resp.StatusCode < 300
@@ -1345,11 +1371,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	}
 	if !allowedStatus {
 		errorJSON(w, http.StatusBadGateway, "upstream_rejected")
-		return http.StatusBadGateway, "upstream_rejected", false
+		return http.StatusBadGateway, "upstream_rejected", false, responseMeta{}
 	}
 	if connectionNominatedAny(resp.Header) {
 		errorJSON(w, http.StatusBadGateway, "dependency_unavailable")
-		return http.StatusBadGateway, "dependency_unavailable", false
+		return http.StatusBadGateway, "dependency_unavailable", false, responseMeta{}
 	}
 	limit := int64(cap.Response.MaxBytes)
 	if p.cfg.MaxResponseBytes < limit {
@@ -1357,18 +1383,18 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	}
 	if limit <= 0 {
 		errorJSON(w, 502, "dependency_unavailable")
-		return 502, "dependency_unavailable", false
+		return 502, "dependency_unavailable", false, responseMeta{}
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil || int64(len(b)) > limit {
 		errorJSON(w, 502, "dependency_unavailable")
-		return 502, "dependency_unavailable", false
+		return 502, "dependency_unavailable", false, responseMeta{}
 	}
 	if value := resp.Header.Get("Content-Length"); value != "" {
 		n, parseErr := strconv.ParseUint(value, 10, 63)
 		if parseErr != nil || strings.Trim(value, "0123456789") != "" || (cap.Method != http.MethodHead && resp.StatusCode != http.StatusNotModified && n != uint64(len(b))) {
 			errorJSON(w, 502, "dependency_unavailable")
-			return 502, "dependency_unavailable", false
+			return 502, "dependency_unavailable", false, responseMeta{}
 		}
 	}
 	for _, check := range checks {
@@ -1376,12 +1402,16 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 		b, err = check(b, resp.Header, resp.StatusCode)
 		if err != nil {
 			status, code := p.writeDecisionError(w, err)
-			return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden
+			return status, code, status == http.StatusUnauthorized || status == http.StatusForbidden, responseMeta{}
 		}
 	}
 	if p.backend != nil && !p.backend.IsFresh() {
 		errorJSON(w, http.StatusServiceUnavailable, "not_ready")
-		return http.StatusServiceUnavailable, "not_ready", false
+		return http.StatusServiceUnavailable, "not_ready", false, responseMeta{}
+	}
+	var meta responseMeta
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		meta = extractResponseMeta(resp.Header)
 	}
 	allowed := map[string]bool{}
 	for _, n := range cap.Response.ForwardHeaders {
@@ -1389,7 +1419,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	}
 	for n, vs := range resp.Header {
 		cn := http.CanonicalHeaderKey(n)
-		if !allowed[cn] || (cn != "Content-Length" && forbiddenHeader(cn)) || strings.HasPrefix(strings.ToLower(cn), "x-forwarded-") {
+		lower := strings.ToLower(cn)
+		if !allowed[cn] || (cn != "Content-Length" && forbiddenHeader(cn)) || strings.HasPrefix(lower, "x-forwarded-") || strings.HasPrefix(lower, "x-exposure-resource-") {
 			continue
 		}
 		if cn == "Content-Length" && len(checks) > 0 {
@@ -1410,7 +1441,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, cap capability, 
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(b)
-	return resp.StatusCode, "", false
+	return resp.StatusCode, "", false, meta
 }
 
 type decisionError struct {
@@ -1440,12 +1471,16 @@ func (p *Proxy) writeDecisionError(w http.ResponseWriter, e error) (int, string)
 	return 502, "dependency_unavailable"
 }
 
-func (p *Proxy) emitHTTPEvent(evSink *sink.Sink, r *http.Request, cap *capability, captures map[string]string, resourceID, verifiedOrg, actor string, statusCode int, errorCode string, authzDenied bool, start time.Time) {
+func (p *Proxy) emitHTTPEvent(evSink *sink.Sink, r *http.Request, cap *capability, captures map[string]string, resourceID, verifiedOrg, actor string, statusCode int, errorCode string, authzDenied bool, start time.Time, metas ...responseMeta) {
 	if evSink == nil {
 		return
 	}
 	if !evSink.ShouldEmitHTTP(r.Method, authzDenied) {
 		return
+	}
+	var meta responseMeta
+	if len(metas) > 0 {
+		meta = metas[0]
 	}
 	eventType := "exposure.request.completed"
 	phase := "attempted"
@@ -1478,6 +1513,17 @@ func (p *Proxy) emitHTTPEvent(evSink *sink.Sink, r *http.Request, cap *capabilit
 			ResourceID:   resourceID,
 		}
 	}
+	if meta.resourceID != "" || meta.resourceType != "" {
+		if sourceRef == nil {
+			sourceRef = &sink.SourceRef{Provider: p.cfg.ProviderID}
+		}
+		if meta.resourceID != "" {
+			sourceRef.ResourceID = meta.resourceID
+		}
+		if meta.resourceType != "" {
+			sourceRef.ResourceType = meta.resourceType
+		}
+	}
 	attemptID := sink.SanitizeToken(r.Header.Get("X-Attempt-ID"))
 	causationEventID := sink.SanitizeToken(r.Header.Get("X-Causation-Event-ID"))
 	causation := &sink.Causation{
@@ -1504,6 +1550,7 @@ func (p *Proxy) emitHTTPEvent(evSink *sink.Sink, r *http.Request, cap *capabilit
 			StatusCode:   statusCode,
 			LatencyMS:    time.Since(start).Milliseconds(),
 			ErrorCode:    errorCode,
+			ResourceMime: meta.resourceMime,
 		},
 	})
 }

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"strings"
@@ -50,6 +51,7 @@ type Summary struct {
 	GRPCCode     string `json:"grpc_code,omitempty"`
 	LatencyMS    int64  `json:"latency_ms"`
 	ErrorCode    string `json:"error_code,omitempty"`
+	ResourceMime string `json:"resource_mime,omitempty"`
 }
 
 // Event is an EventRecord-compatible payload emitted by Exposure PEP handlers.
@@ -303,6 +305,25 @@ func SanitizeToken(v string) string {
 		}
 	}
 	return v
+}
+
+// SanitizeMediaType parses and returns a canonical MIME media type (type/subtype,
+// without parameters) bounded to 128 ASCII bytes, or "" if invalid.
+func SanitizeMediaType(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 256 {
+		return ""
+	}
+	mediaType, _, err := mime.ParseMediaType(v)
+	if err != nil || mediaType == "" || len(mediaType) > 128 {
+		return ""
+	}
+	for i := 0; i < len(mediaType); i++ {
+		if mediaType[i] <= 0x20 || mediaType[i] >= 0x7f {
+			return ""
+		}
+	}
+	return mediaType
 }
 
 func sanitizeActor(v string) string {
