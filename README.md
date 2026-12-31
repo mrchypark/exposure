@@ -244,6 +244,10 @@ background goroutines or memory allocation.
 - `EXPOSURE_SINK_METHODS`: comma-separated HTTP methods to emit on completion, or `*` alone (default: `POST,PUT,PATCH,DELETE`).
 - `EXPOSURE_SINK_INCLUDE_DENIES`: emit PEP `401`/`403` HTTP authorization denials and `Unauthenticated`/`PermissionDenied` gRPC denials regardless of method (default: `true`).
 - `EXPOSURE_SINK_BUFFER_SIZE`: bounded in-memory queue size (default: `1024`, `1..65536`).
+- Upstream `2xx` response metadata headers (stripped from client responses, sanitized into emitted sink events):
+  - `X-Exposure-Resource-ID`: overrides `source_ref.resource_id` (e.g., newly created asset/record ID on `POST`).
+  - `X-Exposure-Resource-Type`: overrides `source_ref.resource_type`.
+  - `X-Exposure-Resource-Mime`: populates `summary.resource_mime` (canonical MIME media type, parameters stripped).
 - `EXPOSURE_SINK_BATCH_SIZE`: max events per batch POST (default: `64`, `1..1000`, must not exceed `EXPOSURE_SINK_BUFFER_SIZE`).
 - `EXPOSURE_SINK_FLUSH_INTERVAL`: periodic flush interval (default: `1s`, `10ms..1m`).
 - `EXPOSURE_SINK_TIMEOUT`: per-batch HTTP delivery timeout (default: `5s`, `100ms..1m`).
